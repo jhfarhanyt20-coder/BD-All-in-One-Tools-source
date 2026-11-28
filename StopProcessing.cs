@@ -19,11 +19,11 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("BD All-in-One Tools")]
 [assembly: AssemblyProduct("BD All-in-One Tools")]
-[assembly: AssemblyCompany("VibeCoder AI (Jamil Hussain)")]
+[assembly: AssemblyCompany("BDCoder AI (Jamil Hussain)")]
 [assembly: AssemblyDescription("BD All-in-One Tools - PC tools for Windows")]
-[assembly: AssemblyCopyright("Copyright (c) 2026 Jamil Hussain (JH Farhan), trading as VibeCoder AI. All rights reserved.")]
-[assembly: AssemblyVersion("2.5.9.0")]
-[assembly: AssemblyFileVersion("2.5.9.0")]
+[assembly: AssemblyCopyright("Copyright (c) 2026 Jamil Hussain (JH Farhan), trading as BDCoder AI. All rights reserved.")]
+[assembly: AssemblyVersion("2.5.10.0")]
+[assembly: AssemblyFileVersion("2.5.10.0")]
 
 namespace StopProcessing
 {
@@ -236,7 +236,7 @@ namespace StopProcessing
         public bool AlertRam = true;
         public bool AlertCpu = true;
         public int AlertRamGb = 2;
-        public string KeepApps = "claude;Vibe Route;StopProcessing";
+        public string KeepApps = "claude;BD Route;Vibe Route;StopProcessing";
 
         private static string FilePath { get { return Path.Combine(AppInfo.DataDir, "settings.ini"); } }
 
@@ -272,6 +272,12 @@ namespace StopProcessing
                 }
             }
             catch { }
+            // Vibe Route is now "BD Route.exe": a keep list that protects the old
+            // name also protects the new one, or Stop All would close BD Route.
+            var keep = new List<string>((s.KeepApps ?? "").Split(';'));
+            bool hasOld = keep.Exists(x => x.Trim().Equals("Vibe Route", StringComparison.OrdinalIgnoreCase));
+            bool hasNew = keep.Exists(x => x.Trim().Equals("BD Route", StringComparison.OrdinalIgnoreCase));
+            if (hasOld && !hasNew) s.KeepApps = (s.KeepApps ?? "").TrimEnd(';') + ";BD Route";
             return s;
         }
 
@@ -610,7 +616,7 @@ namespace StopProcessing
             string xml =
                 "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
                 "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
-                "  <RegistrationInfo><Author>Vibe</Author><Description>Starts BD All-in-One Tools in the system tray when you sign in.</Description></RegistrationInfo>\r\n" +
+                "  <RegistrationInfo><Author>BDCoder AI</Author><Description>Starts BD All-in-One Tools in the system tray when you sign in.</Description></RegistrationInfo>\r\n" +
                 "  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + Esc(user) + "</UserId><Delay>PT10S</Delay></LogonTrigger></Triggers>\r\n" +
                 "  <Principals><Principal id=\"Author\"><UserId>" + Esc(user) + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n" +
                 "  <Settings>\r\n" +
@@ -4337,7 +4343,7 @@ namespace StopProcessing
             var site = new FlatButton { Text = "Website & Downloads", Glyph = "\uE774", Dock = DockStyle.Fill, Margin = new Padding(0, 4, 0, 6), Font = Theme.Semi(9.5f) };
             site.SetColor(Theme.Secondary);
             site.Click += (s, e) => { try { Process.Start(AppInfo.RepoUrl); } catch { } };
-            var lic = MakeLabel("\u00A9 2026 Vibe. All rights reserved.\nLicensed for personal use only. Modifying, " +
+            var lic = MakeLabel("\u00A9 2026 Jamil Hussain (JH Farhan), BDCoder AI. All rights reserved.\nLicensed for personal use only. Modifying, " +
                 "reverse-engineering or redistributing this software is not allowed.", Theme.F(8.5f), Theme.Faint, ContentAlignment.TopLeft);
             lic.AutoEllipsis = false;
 
