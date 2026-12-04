@@ -22,8 +22,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("BDCoder AI (Jamil Hussain)")]
 [assembly: AssemblyDescription("BD All-in-One Tools - PC tools for Windows")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Jamil Hussain (JH Farhan), trading as BDCoder AI. All rights reserved.")]
-[assembly: AssemblyVersion("2.5.10.0")]
-[assembly: AssemblyFileVersion("2.5.10.0")]
+[assembly: AssemblyVersion("2.5.11.0")]
+[assembly: AssemblyFileVersion("2.5.11.0")]
 
 namespace StopProcessing
 {
@@ -82,7 +82,8 @@ namespace StopProcessing
                     d.uTimeoutOrVersion = ms;
                     d.dwInfoFlags = (icon == ToolTipIcon.Warning || icon == ToolTipIcon.Error ? NIIF_WARNING : NIIF_INFO) | NIIF_NOSOUND;
                     shown = Shell_NotifyIcon(NIM_MODIFY, ref d);
-                    if (shown) HideLater(nw.Handle, d.uID, 4000);
+                    // honour the caller's time: the "shutting down soon, click to cancel" note asks for 15 s
+                    if (shown) HideLater(nw.Handle, d.uID, Math.Max(ms, 4000));
                 }
             }
             catch { shown = false; }
@@ -1053,6 +1054,390 @@ namespace StopProcessing
         }
     }
 
+    /// One running process, as read in a single system call.
+    class ProcInfo
+    {
+        public int Pid, Session;
+        public string Name;
+        public long WorkingSet, CpuTicks, Created;
+    }
+
+    /// Reads every running process with ONE NtQuerySystemInformation call. Process.GetProcesses()
+    /// followed by TotalProcessorTime/SessionId opens a handle to every process (and throws for
+    /// the protected ones), which made the 2-second refresh cost ~100 ms of CPU each time.
+    static class FastProcs
+    {
+        [DllImport("ntdll.dll")]
+        static extern int NtQuerySystemInformation(int infoClass, IntPtr buffer, int length, out int returnLength);
+
+        private static readonly object gate = new object();
+        private static IntPtr buf = IntPtr.Zero;
+        private static int bufSize;
+
+        public static List<ProcInfo> Snapshot()
+        {
+            try { lock (gate) return Read(); }
+            catch { return Fallback(); }
+        }
+
+        private static List<ProcInfo> Read()
+        {
+            if (buf == IntPtr.Zero) { bufSize = 512 * 1024; buf = Marshal.AllocHGlobal(bufSize); }
+            for (int tries = 0; ; tries++)
+            {
+                int need;
+                int st = NtQuerySystemInformation(5 /* SystemProcessInformation */, buf, bufSize, out need);
+                if (st == 0) break;
+                if ((uint)st != 0xC0000004 /* STATUS_INFO_LENGTH_MISMATCH */ || tries > 5) throw new Win32Exception(st);
+                Marshal.FreeHGlobal(buf);
+                buf = IntPtr.Zero;
+                bufSize = Math.Max(need, bufSize) + 64 * 1024;
+                buf = Marshal.AllocHGlobal(bufSize);
+            }
+
+            bool x64 = IntPtr.Size == 8;
+            int offName = 0x38, offNameBuf = x64 ? 0x40 : 0x3C, offPid = x64 ? 0x50 : 0x44,
+                offSession = x64 ? 0x64 : 0x50, offWs = x64 ? 0x90 : 0x68;
+            var list = new List<ProcInfo>(256);
+            long pos = 0;
+            while (true)
+            {
+                IntPtr e = new IntPtr(buf.ToInt64() + pos);
+                int next = Marshal.ReadInt32(e, 0);
+                var p = new ProcInfo();
+                p.Created = Marshal.ReadInt64(e, 0x20);
+                p.CpuTicks = Marshal.ReadInt64(e, 0x28) + Marshal.ReadInt64(e, 0x30); // user + kernel
+                p.Pid = (int)Marshal.ReadIntPtr(e, offPid).ToInt64();
+                p.Session = Marshal.ReadInt32(e, offSession);
+                p.WorkingSet = Marshal.ReadIntPtr(e, offWs).ToInt64();
+                int len = Marshal.ReadInt16(e, offName) & 0xffff;
+                IntPtr nb = Marshal.ReadIntPtr(e, offNameBuf);
+                string image = len > 0 && nb != IntPtr.Zero ? Marshal.PtrToStringUni(nb, len / 2) : "";
+                // same names as Process.ProcessName: no folder, no ".exe"
+                if (p.Pid == 0) p.Name = "Idle";
+                else if (p.Pid == 4) p.Name = "System";
+                else
+                {
+                    int slash = image.LastIndexOf('\\');
+                    if (slash >= 0) image = image.Substring(slash + 1);
+                    if (image.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) image = image.Substring(0, image.Length - 4);
+                    p.Name = image;
+                }
+                list.Add(p);
+                if (next == 0) break;
+                pos += next;
+            }
+            return list;
+        }
+
+        private static List<ProcInfo> Fallback()
+        {
+            var list = new List<ProcInfo>();
+            foreach (var pr in Process.GetProcesses())
+            {
+                try
+                {
+                    var p = new ProcInfo { Pid = pr.Id, Name = pr.ProcessName, Session = -1 };
+                    try { p.Session = pr.SessionId; } catch { }
+                    try { p.WorkingSet = pr.WorkingSet64; } catch { }
+                    try { p.CpuTicks = pr.TotalProcessorTime.Ticks; } catch { }
+                    try { p.Created = pr.StartTime.ToFileTimeUtc(); } catch { }
+                    list.Add(p);
+                }
+                catch { }
+                finally { pr.Dispose(); }
+            }
+            return list;
+        }
+    }
+
+    /// One screen whose brightness the app can change.
+    class BrightMonitor
+    {
+        public string Name;          // "K202HQL", "Built-in screen"
+        public string Gdi;           // \\.\DISPLAY1
+        public IntPtr Handle;        // DDC/CI physical monitor handle (0 is a valid handle!)
+        public bool HasHandle;
+        public string WmiInstance;   // laptop panel, changed through WMI instead of DDC/CI
+        public bool Internal;
+        public bool Supported;
+        public uint Min, Max = 100;
+        public int Percent = -1;
+        public string Tag;           // monitor device path, to match it with WMI
+        public string Problem;       // why it can't be changed, shown to the user
+    }
+
+    /// Display brightness for external monitors (DDC/CI through dxva2.dll: the command goes to the
+    /// monitor itself, which Windows' own slider does not do) and for laptop panels (WMI).
+    /// Every call here is slow (a DDC/CI message takes 40-100 ms), so it only runs on a worker thread.
+    static class Brightness
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct PHYSICAL_MONITOR
+        {
+            public IntPtr hPhysicalMonitor;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string szPhysicalMonitorDescription;
+        }
+
+        [DllImport("dxva2.dll", SetLastError = true)]
+        static extern bool GetNumberOfPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, out uint count);
+        [DllImport("dxva2.dll", SetLastError = true)]
+        static extern bool GetPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, uint count, [Out] PHYSICAL_MONITOR[] monitors);
+        [DllImport("dxva2.dll", SetLastError = true)]
+        static extern bool DestroyPhysicalMonitor(IntPtr hMonitor);
+        [DllImport("dxva2.dll", SetLastError = true)]
+        static extern bool GetMonitorBrightness(IntPtr hMonitor, out uint min, out uint cur, out uint max);
+        [DllImport("dxva2.dll", SetLastError = true)]
+        static extern bool SetMonitorBrightness(IntPtr hMonitor, uint value);
+
+        delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdc, IntPtr rect, IntPtr data);
+        [DllImport("user32.dll")]
+        static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc proc, IntPtr data);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct MONITORINFOEX
+        {
+            public int cbSize;
+            public int l, t, r, b, wl, wt, wr, wb;
+            public int dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szDevice;
+        }
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEX info);
+
+        // ---- QueryDisplayConfig: the monitor's real name ("K202HQL", not "Generic PnP Monitor")
+        [StructLayout(LayoutKind.Sequential)]
+        struct LUID { public uint Low; public int High; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct PATH_INFO
+        {
+            public LUID srcAdapter; public uint srcId, srcModeIdx, srcFlags;
+            public LUID tgtAdapter; public uint tgtId, tgtModeIdx, outputTechnology, rotation, scaling, refreshNum, refreshDen, scanLine;
+            public int targetAvailable; public uint tgtFlags;
+            public uint flags;
+        }
+
+        [StructLayout(LayoutKind.Sequential, Size = 64)]
+        struct MODE_INFO { public uint infoType, id; public LUID adapter; }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct SOURCE_NAME
+        {
+            public int type, size; public LUID adapter; public uint id;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string gdiName;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct TARGET_NAME
+        {
+            public int type, size; public LUID adapter; public uint id;
+            public uint flags, outputTechnology; public ushort edidManufacture, edidProduct; public uint connectorInstance;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string friendlyName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string devicePath;
+        }
+
+        [DllImport("user32.dll")]
+        static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPath, out uint numMode);
+        [DllImport("user32.dll")]
+        static extern int QueryDisplayConfig(uint flags, ref uint numPath, [Out] PATH_INFO[] paths, ref uint numMode, [Out] MODE_INFO[] modes, IntPtr topology);
+        [DllImport("user32.dll")]
+        static extern int DisplayConfigGetDeviceInfo(ref SOURCE_NAME info);
+        [DllImport("user32.dll")]
+        static extern int DisplayConfigGetDeviceInfo(ref TARGET_NAME info);
+
+        class Target { public string Gdi, Name, DevicePath; public bool Internal; }
+
+        static List<Target> Targets()
+        {
+            var list = new List<Target>();
+            try
+            {
+                uint np, nm;
+                if (GetDisplayConfigBufferSizes(2 /* QDC_ONLY_ACTIVE_PATHS */, out np, out nm) != 0) return list;
+                var paths = new PATH_INFO[np];
+                var modes = new MODE_INFO[nm];
+                if (QueryDisplayConfig(2, ref np, paths, ref nm, modes, IntPtr.Zero) != 0) return list;
+                for (int i = 0; i < np; i++)
+                {
+                    var src = new SOURCE_NAME { type = 1, size = Marshal.SizeOf(typeof(SOURCE_NAME)), adapter = paths[i].srcAdapter, id = paths[i].srcId };
+                    var tgt = new TARGET_NAME { type = 2, size = Marshal.SizeOf(typeof(TARGET_NAME)), adapter = paths[i].tgtAdapter, id = paths[i].tgtId };
+                    if (DisplayConfigGetDeviceInfo(ref src) != 0) continue;
+                    DisplayConfigGetDeviceInfo(ref tgt);
+                    uint tech = paths[i].outputTechnology;
+                    list.Add(new Target
+                    {
+                        Gdi = src.gdiName,
+                        Name = tgt.friendlyName,
+                        DevicePath = tgt.devicePath,
+                        // LVDS, embedded DisplayPort / UDI and "internal" are laptop panels
+                        Internal = tech == 0x80000000 || tech == 6 || tech == 11 || tech == 13
+                    });
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        /// Finds every screen and reads its brightness. Old handles are released first.
+        public static List<BrightMonitor> Detect(List<BrightMonitor> old)
+        {
+            Release(old);
+            var result = new List<BrightMonitor>();
+            var targets = Targets();
+            var hmons = new List<IntPtr>();
+            EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (h, dc, r, d) => { hmons.Add(h); return true; }, IntPtr.Zero);
+
+            foreach (var hm in hmons)
+            {
+                var mi = new MONITORINFOEX { cbSize = Marshal.SizeOf(typeof(MONITORINFOEX)) };
+                string gdi = GetMonitorInfo(hm, ref mi) ? mi.szDevice : "";
+                var mine = targets.Where(t => string.Equals(t.Gdi, gdi, StringComparison.OrdinalIgnoreCase)).ToList();
+                uint n;
+                PHYSICAL_MONITOR[] pms = new PHYSICAL_MONITOR[0];
+                if (GetNumberOfPhysicalMonitorsFromHMONITOR(hm, out n) && n > 0)
+                {
+                    pms = new PHYSICAL_MONITOR[n];
+                    if (!GetPhysicalMonitorsFromHMONITOR(hm, n, pms)) pms = new PHYSICAL_MONITOR[0];
+                }
+                int count = Math.Max(pms.Length, mine.Count);
+                for (int i = 0; i < count; i++)
+                {
+                    var t = i < mine.Count ? mine[i] : null;
+                    var m = new BrightMonitor { Gdi = gdi };
+                    if (i < pms.Length) { m.Handle = pms[i].hPhysicalMonitor; m.HasHandle = true; }
+                    m.Internal = t != null && t.Internal;
+                    m.Name = t != null && !string.IsNullOrEmpty(t.Name) ? t.Name
+                           : m.Internal ? "Built-in screen"
+                           : i < pms.Length && !string.IsNullOrEmpty(pms[i].szPhysicalMonitorDescription) ? pms[i].szPhysicalMonitorDescription
+                           : "Monitor";
+                    if (m.Internal && (t == null || string.IsNullOrEmpty(t.Name))) m.Name = "Built-in screen";
+                    m.Tag = t == null ? null : t.DevicePath;
+                    result.Add(m);
+                }
+            }
+
+            // laptop panels: WMI (they have no DDC/CI)
+            var wmi = WmiPanels();
+            foreach (var w in wmi)
+            {
+                var m = result.FirstOrDefault(x => x.Tag != null && w.Key.StartsWith(InstanceOf(x.Tag), StringComparison.OrdinalIgnoreCase));
+                if (m == null && wmi.Count == 1) m = result.FirstOrDefault(x => x.Internal) ?? (result.Count == 1 ? result[0] : null);
+                if (m == null) { m = new BrightMonitor { Name = "Built-in screen", Internal = true }; result.Add(m); }
+                m.WmiInstance = w.Key;
+                m.Supported = true;
+                m.Min = 0; m.Max = 100;
+                m.Percent = w.Value;
+            }
+
+            // external screens: ask the monitor itself (DDC/CI). Monitors answer slowly or miss a
+            // message now and then, so each one gets a few tries.
+            for (int i = 0; i < result.Count; i++)
+            {
+                var m = result[i];
+                if (m.WmiInstance != null) continue;
+                if (!m.HasHandle) { m.Problem = "Windows gave no control handle for this screen."; continue; }
+                for (int tryN = 0; tryN < 3 && !m.Supported; tryN++)
+                {
+                    uint min, cur, max;
+                    if (GetMonitorBrightness(m.Handle, out min, out cur, out max) && max > min)
+                    {
+                        m.Supported = true; m.Min = min; m.Max = max;
+                        m.Percent = (int)Math.Round((Math.Min(Math.Max(cur, min), max) - min) * 100.0 / (max - min));
+                    }
+                    else Thread.Sleep(60);
+                }
+                if (!m.Supported)
+                    m.Problem = m.Internal
+                        ? "This built-in screen can't be dimmed from Windows (no driver support)."
+                        : "This monitor did not answer. Turn on DDC/CI in the monitor's own menu (the buttons on the monitor), then press refresh.";
+            }
+
+            // the same name twice ("K202HQL", "K202HQL") gets a number
+            foreach (var g in result.GroupBy(x => x.Name).Where(g => g.Count() > 1))
+            {
+                int k = 1;
+                foreach (var m in g) m.Name = m.Name + " (" + (k++) + ")";
+            }
+            return result;
+        }
+
+        /// "\\?\DISPLAY#ACR0306#5&1a2b&0&UID4352#{guid}" -> "DISPLAY\ACR0306\5&1a2b&0&UID4352",
+        /// the start of the WMI InstanceName of the same screen.
+        static string InstanceOf(string devicePath)
+        {
+            string p = devicePath;
+            if (p.StartsWith(@"\\?\")) p = p.Substring(4);
+            int g = p.LastIndexOf("#{", StringComparison.Ordinal);
+            if (g > 0) p = p.Substring(0, g);
+            return p.Replace('#', '\\');
+        }
+
+        /// WMI InstanceName -> current brightness (0-100), for screens that support WmiMonitorBrightness.
+        static Dictionary<string, int> WmiPanels()
+        {
+            var d = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                using (var s = new System.Management.ManagementObjectSearcher(@"root\wmi", "SELECT InstanceName, CurrentBrightness, Active FROM WmiMonitorBrightness"))
+                using (var all = s.Get())
+                    foreach (System.Management.ManagementObject o in all)
+                        using (o)
+                        {
+                            object active = o["Active"];
+                            if (active is bool && !(bool)active) continue;
+                            d[Convert.ToString(o["InstanceName"])] = Convert.ToInt32(o["CurrentBrightness"]);
+                        }
+            }
+            catch { } // no laptop panel: the class does not exist
+            return d;
+        }
+
+        /// Sets one screen. Returns false if it did not accept the change.
+        public static bool Set(BrightMonitor m, int percent)
+        {
+            percent = Math.Max(0, Math.Min(100, percent));
+            if (m.WmiInstance != null) return WmiSet(m.WmiInstance, percent);
+            if (!m.HasHandle || !m.Supported) return false;
+            uint v = (uint)Math.Round(m.Min + (m.Max - m.Min) * percent / 100.0);
+            for (int tryN = 0; tryN < 2; tryN++)
+            {
+                if (SetMonitorBrightness(m.Handle, v)) return true;
+                Thread.Sleep(50);
+            }
+            return false;
+        }
+
+        static bool WmiSet(string instance, int percent)
+        {
+            try
+            {
+                using (var s = new System.Management.ManagementObjectSearcher(@"root\wmi", "SELECT * FROM WmiMonitorBrightnessMethods"))
+                using (var all = s.Get())
+                    foreach (System.Management.ManagementObject o in all)
+                        using (o)
+                        {
+                            if (!string.Equals(Convert.ToString(o["InstanceName"]), instance, StringComparison.OrdinalIgnoreCase)) continue;
+                            o.InvokeMethod("WmiSetBrightness", new object[] { (uint)1, (byte)percent });
+                            return true;
+                        }
+            }
+            catch { }
+            return false;
+        }
+
+        public static void Release(List<BrightMonitor> list)
+        {
+            if (list == null) return;
+            foreach (var m in list)
+            {
+                if (m.HasHandle) { try { DestroyPhysicalMonitor(m.Handle); } catch { } }
+                m.HasHandle = false;
+                m.Supported = m.WmiInstance != null;
+            }
+        }
+    }
+
     // ------------------------------------------------------------------
     //  Custom controls
     // ------------------------------------------------------------------
@@ -1292,6 +1677,123 @@ namespace StopProcessing
             Theme.FillRound(g, Theme.Inset, new Rectangle(0, y, Width - 1, h), h / 2);
             int w = (int)((Width - 1) * (val / (double)max));
             if (w > h) Theme.FillRound(g, Bar, new Rectangle(0, y, w, h), h / 2);
+        }
+    }
+
+    /// A flat 0-100 slider in the app's style: drag, click, mouse wheel or arrow keys.
+    class SlimSlider : Control
+    {
+        private int val = 50;
+        private bool drag, hot;
+        public Color Bar = Theme.Amber;
+        /// Raised only when the USER moves it (not when code sets Value).
+        public event EventHandler UserChanged;
+        public bool Dragging { get { return drag; } }
+
+        public SlimSlider()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            TabStop = true;
+            Cursor = Cursors.Hand;
+            Height = 28;
+            Margin = new Padding(0);
+        }
+
+        public int Value
+        {
+            get { return val; }
+            set { int v = Math.Max(0, Math.Min(100, value)); if (v != val) { val = v; Invalidate(); } }
+        }
+
+        private void UserSet(int v)
+        {
+            v = Math.Max(0, Math.Min(100, v));
+            if (v == val) return;
+            val = v;
+            Invalidate();
+            if (UserChanged != null) UserChanged(this, EventArgs.Empty);
+        }
+
+        private const int Knob = 16;
+        private int TrackLeft { get { return Knob / 2 + 1; } }
+        private int TrackWidth { get { return Math.Max(1, Width - Knob - 2); } }
+
+        private void SetFromX(int x)
+        {
+            UserSet((int)Math.Round((x - TrackLeft) * 100.0 / TrackWidth));
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (!Enabled || e.Button != MouseButtons.Left) return;
+            Focus();
+            drag = true;
+            Capture = true;
+            SetFromX(e.X);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (drag) SetFromX(e.X);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            drag = false;
+            Capture = false;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hot = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hot = false; Invalidate(); base.OnMouseLeave(e); }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            if (Enabled) UserSet(val + (e.Delta > 0 ? 5 : -5));
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            Keys k = keyData & Keys.KeyCode;
+            return k == Keys.Left || k == Keys.Right || k == Keys.Up || k == Keys.Down || base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (!Enabled) return;
+            if (e.KeyCode == Keys.Left || e.KeyCode == Keys.Down) UserSet(val - 1);
+            else if (e.KeyCode == Keys.Right || e.KeyCode == Keys.Up) UserSet(val + 1);
+            else if (e.KeyCode == Keys.PageDown) UserSet(val - 10);
+            else if (e.KeyCode == Keys.PageUp) UserSet(val + 10);
+            else if (e.KeyCode == Keys.Home) UserSet(0);
+            else if (e.KeyCode == Keys.End) UserSet(100);
+        }
+
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(Parent != null ? Parent.BackColor : Theme.Bg);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int h = 6, y = (Height - h) / 2;
+            Theme.FillRound(g, Theme.Inset, new Rectangle(TrackLeft, y, TrackWidth, h), h / 2);
+            int x = TrackLeft + (int)Math.Round(TrackWidth * val / 100.0);
+            Color bar = Enabled ? Bar : Theme.Disabled;
+            if (x - TrackLeft > 1) Theme.FillRound(g, bar, new Rectangle(TrackLeft, y, x - TrackLeft, h), h / 2);
+            var knob = new Rectangle(x - Knob / 2, (Height - Knob) / 2, Knob, Knob);
+            Color kc = !Enabled ? Theme.Faint : (hot || drag || Focused) ? Color.White : Theme.Soft;
+            using (var b = new SolidBrush(kc)) g.FillEllipse(b, knob);
+            if (Focused && Enabled)
+                using (var p = new Pen(Color.FromArgb(120, bar), 2f))
+                    g.DrawEllipse(p, Rectangle.Inflate(knob, 2, 2));
         }
     }
 
@@ -1692,7 +2194,7 @@ namespace StopProcessing
             const int w = 460;
             int textW = w - 2 - 52;
             Font body = Theme.F(9.5f);
-            Size ms = TextRenderer.MeasureText(message, body, new Size(textW, 0), TextFormatFlags.WordBreak);
+            Size ms = TextRenderer.MeasureText(message, body, new Size(textW, 0), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
             int h = 2 + 24 + 30 + 10 + ms.Height + 26 + 38 + 20;
             ClientSize = new Size(w, h);
 
@@ -1707,7 +2209,8 @@ namespace StopProcessing
                 Font = Theme.F(12.5f, FontStyle.Bold),
                 ForeColor = Theme.Text,
                 AutoSize = true,
-                Location = new Point(24, 24)
+                Location = new Point(24, 24),
+                UseMnemonic = false // "&" in a path or app name must show as "&"
             });
             inner.Controls.Add(new Label
             {
@@ -1715,7 +2218,8 @@ namespace StopProcessing
                 Font = body,
                 ForeColor = Theme.Soft,
                 Location = new Point(25, 62),
-                Size = new Size(textW + 4, ms.Height + 6)
+                Size = new Size(textW + 4, ms.Height + 6),
+                UseMnemonic = false
             });
 
             int x = w - 2 - 24;
@@ -1784,7 +2288,7 @@ namespace StopProcessing
         private System.Windows.Forms.Timer refreshTimer;
         private volatile bool isStopping;
         private CancellationTokenSource stopCancel;
-        private readonly Dictionary<int, Tuple<TimeSpan, DateTime>> lastSample = new Dictionary<int, Tuple<TimeSpan, DateTime>>();
+        private readonly Dictionary<int, Tuple<long, DateTime>> lastSample = new Dictionary<int, Tuple<long, DateTime>>();
 
         // cleaner page
         private PageHeader cleanHeader;
@@ -1794,7 +2298,9 @@ namespace StopProcessing
         private CheckToggle askLocked;
         private SlimBar cleanProgress;
         private ListBox cleanLog;
-        private volatile bool isCleaning;
+        private volatile bool isCleaning;   // the Cleaner is busy (a size scan or a real clean)
+        private volatile bool isScanOnly;   // ...and it is only measuring sizes, nothing is being deleted
+        private bool CleanRunning { get { return isCleaning && !isScanOnly; } }
         private bool scannedOnce;
 
         // power page
@@ -1803,6 +2309,7 @@ namespace StopProcessing
         private FlatButton fixButton, restoreButton, recheckButton, fullShutdownButton;
         private ListBox powerLog;
         private volatile bool isPowerBusy;
+        private bool powerChecking;
         private bool powerCheckedOnce;
 
         private static readonly string[] CRITICAL = new string[]
@@ -1877,11 +2384,17 @@ namespace StopProcessing
             StartAlerts();
 
             // background start-up work runs from here (OnShown does not fire while hidden in the tray)
+            // nothing here may slow the first paint: schtasks, file clean-up and the update check
+            // wait until the window has been up for a moment
             var t = new System.Windows.Forms.Timer { Interval = 4000 };
-            t.Tick += (s, ev) => { t.Stop(); t.Dispose(); CheckForUpdates(false); };
+            t.Tick += (s, ev) =>
+            {
+                t.Stop(); t.Dispose();
+                ThreadPool.QueueUserWorkItem(_ => Updater.CleanupOld());
+                SyncStartupTask();
+                CheckForUpdates(false);
+            };
             t.Start();
-            Updater.CleanupOld();
-            SyncStartupTask();
         }
 
         // ---------------- tray ----------------
@@ -1978,7 +2491,7 @@ namespace StopProcessing
         private void ExitApp()
         {
             reallyExit = true;
-            if (!Visible && (isStopping || isCleaning)) ShowFromTray(-1);
+            if (!Visible && (isStopping || CleanRunning)) ShowFromTray(-1);
             Close();
             reallyExit = false; // only reached if closing was cancelled
         }
@@ -2005,7 +2518,7 @@ namespace StopProcessing
 
         private void RestartIntoUpdate()
         {
-            if (isStopping || isCleaning)
+            if (isStopping || CleanRunning)
             {
                 ShowFromTray(-1);
                 ThemedDialog.Show(this, "Restart to update", "Wait until the current job finishes, then restart to update.", new[] { "OK" }, 0, Theme.Blue);
@@ -2014,16 +2527,21 @@ namespace StopProcessing
             try { Updater.Restart(!Visible); reallyExit = true; Close(); } catch { reallyExit = false; }
         }
 
+        private static readonly object startupTaskLock = new object();
+
         private void SyncStartupTask(bool userAsked = false)
         {
             if (!isAdmin) return;
-            bool want = settings.StartWithWindows;
-            bool safe = AppInfo.InSafeFolder;
             var th = new Thread(() =>
             {
                 string error = null;
+                // one schtasks change at a time, always for the LATEST setting: clicking on/off
+                // quickly could otherwise leave the task registered while the setting says off
+                lock (startupTaskLock)
                 try
                 {
+                    bool want = settings.StartWithWindows;
+                    bool safe = AppInfo.InSafeFolder;
                     // re-registering on every start keeps the task pointing at the current exe location
                     if (want && safe) error = StartupTask.Enable();
                     else
@@ -2183,6 +2701,7 @@ namespace StopProcessing
 
             if (idx == 1 && !scannedOnce) { scannedOnce = true; StartScan(); }
             if (idx == 2 && !powerCheckedOnce) { powerCheckedOnce = true; CheckPowerAsync(); }
+            if (idx == 2) BrightOnPageShown();
             if (idx == 3) RefreshPcInfo();
         }
 
@@ -2262,7 +2781,10 @@ namespace StopProcessing
         private int AskOnUi(string title, string message, string[] buttons, int primary, Color accent)
         {
             if (!InvokeRequired) return ThemedDialog.Show(this, title, message, buttons, primary, accent);
-            return (int)Invoke(new Func<int>(() => ThemedDialog.Show(this, title, message, buttons, primary, accent)));
+            // a worker can still ask while the app is closing: answer "cancel" instead of crashing
+            if (IsDisposed || !IsHandleCreated) return -1;
+            try { return (int)Invoke(new Func<int>(() => IsDisposed ? -1 : ThemedDialog.Show(this, title, message, buttons, primary, accent))); }
+            catch { return -1; }
         }
 
         // =================================================================
@@ -2474,7 +2996,24 @@ namespace StopProcessing
         private static extern bool QueryFullProcessImageName(IntPtr h, int flags, System.Text.StringBuilder name, ref int size);
 
         private readonly object snapshotLock = new object();
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<int, string> pathCache = new System.Collections.Concurrent.ConcurrentDictionary<int, string>();
+        private class PathEntry { public long Created; public string Path; }
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<int, PathEntry> pathCache = new System.Collections.Concurrent.ConcurrentDictionary<int, PathEntry>();
+
+        /// Exe path of a process, looked up once per process. The start time is part of the key,
+        /// so a new process that gets a recycled PID never inherits the old one's path.
+        private string CachedPath(int pid, long created)
+        {
+            PathEntry e;
+            if (pathCache.TryGetValue(pid, out e) && e.Created == created) return e.Path;
+            string path = ExePath(pid);
+            pathCache[pid] = new PathEntry { Created = created, Path = path };
+            return path;
+        }
+
+        private void ForgetDeadPaths(HashSet<int> alive)
+        {
+            foreach (var dead in pathCache.Keys.Where(k => !alive.Contains(k)).ToList()) { PathEntry gone; pathCache.TryRemove(dead, out gone); }
+        }
         private static readonly int mySession = Process.GetCurrentProcess().SessionId;
         private static readonly int myPid = Process.GetCurrentProcess().Id;
         private volatile bool refreshing;
@@ -2510,6 +3049,15 @@ namespace StopProcessing
                 if (!isStopping && currentPage == 0 && Visible && WindowState != FormWindowState.Minimized) RefreshGrid();
             };
             refreshTimer.Start();
+            // the first list must not be ready before the window can receive it (BeginInvoke would
+            // fail and the grid would stay empty until the next 2-second tick)
+            if (IsHandleCreated) RefreshGrid();
+            else HandleCreated += FirstRefresh;
+        }
+
+        private void FirstRefresh(object sender, EventArgs e)
+        {
+            HandleCreated -= FirstRefresh;
             RefreshGrid();
         }
 
@@ -2538,32 +3086,27 @@ namespace StopProcessing
             {
                 var snap = new Snapshot();
                 var alive = new HashSet<int>();
-                foreach (var p in Process.GetProcesses())
+                var now = DateTime.UtcNow;
+                foreach (var p in FastProcs.Snapshot())
                 {
                     try
                     {
-                        int pid = p.Id;
+                        int pid = p.Pid;
                         alive.Add(pid);
                         snap.Total++;
-                        long mem = 0;
-                        int session = -1;
-                        try { mem = p.WorkingSet64; } catch { }
-                        try { session = p.SessionId; } catch { }
-                        string path;
-                        if (!pathCache.TryGetValue(pid, out path)) { path = ExePath(pid); pathCache[pid] = path; }
-                        double cpu = SampleCpu(p);
-                        snap.Memory += mem;
+                        string path = pid <= 4 ? "" : CachedPath(pid, p.Created);
+                        double cpu = SampleCpu(pid, p.CpuTicks, now);
+                        snap.Memory += p.WorkingSet;
                         snap.Cpu += cpu;
-                        var row = new ProcRow { Pid = pid, Name = p.ProcessName, Memory = mem, Cpu = cpu, Path = path, Session = session };
+                        var row = new ProcRow { Pid = pid, Name = p.Name, Memory = p.WorkingSet, Cpu = cpu, Path = path, Session = p.Session };
                         row.Role = IsProtected(row) ? "SYSTEM PROTECTED" : IsKept(row.Name) ? "KEPT" : "normal";
                         if (row.Role == "normal") snap.Stoppable++;
                         snap.Rows.Add(row);
                     }
                     catch { }
-                    finally { p.Dispose(); }
                 }
                 foreach (var dead in lastSample.Keys.Where(k => !alive.Contains(k)).ToList()) lastSample.Remove(dead);
-                foreach (var dead in pathCache.Keys.Where(k => !alive.Contains(k)).ToList()) { string gone; pathCache.TryRemove(dead, out gone); }
+                ForgetDeadPaths(alive);
                 snap.Rows = snap.Rows.OrderByDescending(r => r.Memory).ToList();
                 return snap;
             }
@@ -2612,23 +3155,17 @@ namespace StopProcessing
             if (!string.Equals(row.Cells[col].Value as string, value)) row.Cells[col].Value = value;
         }
 
-        private double SampleCpu(Process p)
+        private double SampleCpu(int pid, long cpuTicks, DateTime now)
         {
-            try
+            double value = 0;
+            Tuple<long, DateTime> prev;
+            if (lastSample.TryGetValue(pid, out prev))
             {
-                var now = DateTime.UtcNow;
-                var cpu = p.TotalProcessorTime;
-                double value = 0;
-                Tuple<TimeSpan, DateTime> prev;
-                if (lastSample.TryGetValue(p.Id, out prev))
-                {
-                    double ms = (now - prev.Item2).TotalMilliseconds;
-                    if (ms > 50) value = (cpu - prev.Item1).TotalMilliseconds / ms * 100.0 / Environment.ProcessorCount;
-                }
-                lastSample[p.Id] = Tuple.Create(cpu, now);
-                return Math.Max(0, Math.Min(100, value));
+                double ms = (now - prev.Item2).TotalMilliseconds;
+                if (ms > 50) value = (cpuTicks - prev.Item1) / 10000.0 / ms * 100.0 / Environment.ProcessorCount;
             }
-            catch { return 0; }
+            lastSample[pid] = Tuple.Create(cpuTicks, now);
+            return Math.Max(0, Math.Min(100, value));
         }
 
         /// Windows itself, services (session 0), other users' sessions and this app are never stopped.
@@ -2648,16 +3185,16 @@ namespace StopProcessing
             "regedit", "mstsc", "SnippingTool", "charmap", "magnify", "osk", "xcopy", "robocopy", "timeout", "choice"
         };
 
+        private static readonly HashSet<string> criticalSet = new HashSet<string>(CRITICAL, StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> userToolSet = new HashSet<string>(USER_TOOLS, StringComparer.OrdinalIgnoreCase);
+        private static readonly string winDirSlash = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\') + "\\";
+
         private bool IsCritical(string name, string path)
         {
             if (name.Equals("StopProcessing", StringComparison.OrdinalIgnoreCase)) return true;
-            if (CRITICAL.Any(c => name.Equals(c, StringComparison.OrdinalIgnoreCase))) return true;
-            if (USER_TOOLS.Any(c => name.Equals(c, StringComparison.OrdinalIgnoreCase))) return false;
-            if (!string.IsNullOrEmpty(path))
-            {
-                string win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-                if (path.StartsWith(win + "\\", StringComparison.OrdinalIgnoreCase)) return true;
-            }
+            if (criticalSet.Contains(name)) return true;
+            if (userToolSet.Contains(name)) return false;
+            if (!string.IsNullOrEmpty(path) && path.StartsWith(winDirSlash, StringComparison.OrdinalIgnoreCase)) return true;
             return false;
         }
 
@@ -2689,8 +3226,8 @@ namespace StopProcessing
             int pid = (int)row.Tag;
             string name = Convert.ToString(row.Cells[0].Value);
             bool prot = Convert.ToString(row.Cells[4].Value) == "SYSTEM PROTECTED";
-            string path;
-            if (!pathCache.TryGetValue(pid, out path)) path = ExePath(pid);
+            PathEntry pe;
+            string path = pathCache.TryGetValue(pid, out pe) ? pe.Path : ExePath(pid);
 
             procMenu.Items.Clear();
             var head = new ToolStripMenuItem(name + "  (PID " + pid + ")") { Enabled = false, Padding = new Padding(8, 5, 8, 5) };
@@ -3129,6 +3666,7 @@ namespace StopProcessing
         {
             if (isCleaning) return;
             SetCleanBusy(true);
+            isScanOnly = true;
             cleanTotalHint.Text = "Scanning\u2026";
             foreach (var t in cleanTargets) { t.Row.SizeText = "\u2026"; t.Row.StatusText = ""; }
 
@@ -3162,7 +3700,7 @@ namespace StopProcessing
                         tt.Row.StatusText = tt.Files.ToString("N0") + " items";
                     });
                 }
-                Ui(() => { SetCleanBusy(false); UpdateCleanTotal(); });
+                Ui(() => { isScanOnly = false; SetCleanBusy(false); UpdateCleanTotal(); });
             });
             th.IsBackground = true;
             th.Start();
@@ -3184,6 +3722,7 @@ namespace StopProcessing
             cleanSummary.Text = "";
             cleanProgress.Value = 0;
             bool ask = askLocked.Checked;
+            IntPtr formHandle = Handle; // read on the UI thread; the worker must not touch the form
 
             var th = new Thread(() =>
             {
@@ -3219,7 +3758,7 @@ namespace StopProcessing
                     {
                         long items;
                         long size = RecycleBinSize(out items);
-                        int hr = Native.SHEmptyRecycleBin(Handle, null, 0x1 | 0x2 | 0x4);
+                        int hr = Native.SHEmptyRecycleBin(formHandle, null, 0x1 | 0x2 | 0x4);
                         if (hr == 0 || items == 0) { freed = size; deleted = (int)items; }
                         else skipped = 1;
                         processed++;
@@ -3250,7 +3789,7 @@ namespace StopProcessing
                                 {
                                     skipped++;
                                     string outside = Path.GetFileName(f);
-                                    Ui(() => AddLog(cleanLog, "Skipped (not inside the folder any more): " + outside));
+                                    if (skipped <= MaxSkipLines) Ui(() => AddLog(cleanLog, "Skipped (not inside the folder any more): " + outside));
                                     continue;
                                 }
                                 freed += len;
@@ -3260,7 +3799,9 @@ namespace StopProcessing
                             {
                                 skipped++;
                                 string shortName = Path.GetFileName(f);
-                                Ui(() => AddLog(cleanLog, "Skipped (in use): " + shortName));
+                                // thousands of locked browser-cache files must not flood the window with log lines
+                                if (skipped <= MaxSkipLines) Ui(() => AddLog(cleanLog, "Skipped (in use): " + shortName));
+                                else if (skipped == MaxSkipLines + 1) Ui(() => AddLog(cleanLog, "More skipped files are counted, not listed."));
                                 if (!skipAll)
                                 {
                                     // asked only once per clean: every other locked file is skipped automatically
@@ -3319,6 +3860,8 @@ namespace StopProcessing
             th.IsBackground = true;
             th.Start();
         }
+
+        private const int MaxSkipLines = 25;
 
         private void RescanSizesOnly()
         {
@@ -3456,6 +3999,289 @@ namespace StopProcessing
             }
         }
 
+        // ---- Brightness (Power Fix page) ----
+        // Every DDC/CI message takes 40-100 ms and a monitor flooded with them hangs or ignores them,
+        // so ONE worker thread owns the monitor handles, does all the calls, and while the slider is
+        // dragged only the newest value is sent (at most about 6 per second).
+
+        private class BrightView { public string Name, Problem; public bool Supported, Wmi; public int Percent; }
+
+        private SlimSlider brightSlider;
+        private Label brightValue, brightStatus;
+        private FlatButton brightPick, brightRefresh;
+        private List<BrightView> brightViews = new List<BrightView>();
+        private int brightSel = -1;                 // -1 = all screens
+        private DateTime brightUserAt = DateTime.MinValue, brightDetectAt = DateTime.MinValue;
+        private readonly object brightLock = new object();
+        private readonly AutoResetEvent brightWake = new AutoResetEvent(false);
+        private Thread brightThread;
+        private volatile bool brightStop;
+        private bool brightDetectWanted;
+        private int brightSetValue = -1, brightSetTarget = -1;
+
+        private Control BuildBrightnessCard()
+        {
+            var card = new Card { Dock = DockStyle.Fill, Padding = new Padding(18, 10, 14, 8), Margin = new Padding(0, 14, 0, 0) };
+            var t = Table(3, 3, Theme.Card);
+            t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            t.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 170F));
+            t.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 52F));
+            t.RowStyles.Add(new RowStyle(SizeType.Absolute, 34F));
+            t.RowStyles.Add(new RowStyle(SizeType.Absolute, 32F));
+            t.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+
+            var title = new Label { Dock = DockStyle.Fill, Margin = new Padding(0), UseMnemonic = false };
+            title.Paint += (s, e) =>
+            {
+                e.Graphics.Clear(Theme.Card);
+                TextRenderer.DrawText(e.Graphics, "\uE706", Theme.Icon(12f), new Rectangle(0, 0, 24, title.Height), Theme.Amber,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                TextRenderer.DrawText(e.Graphics, "Brightness", Theme.Semi(10.5f), new Rectangle(28, 0, title.Width - 28, title.Height), Theme.Text,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+            };
+
+            brightPick = new FlatButton { Text = "All screens", Glyph = "\uE7F4", Dock = DockStyle.Fill, Margin = new Padding(0, 3, 8, 3), Font = Theme.Semi(9f), Visible = false };
+            brightPick.SetColor(Theme.Secondary);
+            brightPick.Click += (s, e) => ShowBrightPicker();
+
+            brightRefresh = new FlatButton { Text = "", Glyph = "\uE72C", Dock = DockStyle.Fill, Margin = new Padding(8, 3, 0, 3), Font = Theme.Semi(9.5f) };
+            brightRefresh.SetColor(Theme.Secondary);
+            brightRefresh.Click += (s, e) => BrightRequestDetect();
+
+            brightSlider = new SlimSlider { Dock = DockStyle.Fill, Enabled = false, Margin = new Padding(0, 2, 8, 2) };
+            brightSlider.UserChanged += (s, e) =>
+            {
+                brightUserAt = DateTime.UtcNow;
+                brightValue.Text = brightSlider.Value + " %";
+                BrightRequestSet(brightSlider.Value);
+            };
+
+            brightValue = MakeLabel("\u2013", Theme.Semi(10f), Theme.Text, ContentAlignment.MiddleRight);
+            brightStatus = MakeLabel("Reading your screens\u2026", Theme.F(8.5f), Theme.Faint, ContentAlignment.TopLeft);
+            brightStatus.AutoEllipsis = true;
+
+            t.Controls.Add(title, 0, 0);
+            t.Controls.Add(brightPick, 1, 0);
+            t.Controls.Add(brightRefresh, 2, 0);
+            t.Controls.Add(brightSlider, 0, 1);
+            t.SetColumnSpan(brightSlider, 2);
+            t.Controls.Add(brightValue, 2, 1);
+            t.Controls.Add(brightStatus, 0, 2);
+            t.SetColumnSpan(brightStatus, 3);
+            card.Controls.Add(t);
+            return card;
+        }
+
+        /// Reads the screens again when the Power Fix page is opened (the user may have used the
+        /// monitor's own buttons since), at most every 15 seconds.
+        private void BrightOnPageShown()
+        {
+            if ((DateTime.UtcNow - brightDetectAt).TotalSeconds >= 15) BrightRequestDetect();
+        }
+
+        private void BrightRequestDetect()
+        {
+            brightDetectAt = DateTime.UtcNow;
+            brightRefresh.Enabled = false;
+            if (brightViews.Count == 0) SetBrightStatus("Reading your screens\u2026", false);
+            lock (brightLock) brightDetectWanted = true;
+            BrightEnsureWorker();
+            brightWake.Set();
+        }
+
+        private void BrightRequestSet(int percent)
+        {
+            lock (brightLock) { brightSetValue = percent; brightSetTarget = brightSel; }
+            BrightEnsureWorker();
+            brightWake.Set();
+        }
+
+        private void BrightEnsureWorker()
+        {
+            if (brightThread != null) return;
+            brightThread = new Thread(BrightLoop) { IsBackground = true, Name = "Brightness" };
+            brightThread.Start();
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged += BrightDisplaysChanged;
+        }
+
+        private void BrightDisplaysChanged(object sender, EventArgs e)
+        {
+            // a monitor was plugged in or out: the old handles are no longer valid
+            Ui(() => { if (!IsDisposed) BrightRequestDetect(); });
+        }
+
+        private void BrightLoop()
+        {
+            List<BrightMonitor> list = null;
+            try
+            {
+                while (!brightStop)
+                {
+                    brightWake.WaitOne();
+                    if (brightStop) break;
+                    bool detect;
+                    int value, target;
+                    lock (brightLock)
+                    {
+                        detect = brightDetectWanted; brightDetectWanted = false;
+                        value = brightSetValue; target = brightSetTarget; brightSetValue = -1;
+                    }
+
+                    if (detect)
+                    {
+                        try { list = Brightness.Detect(list); }
+                        catch { list = new List<BrightMonitor>(); }
+                        var views = list.Select(m => new BrightView { Name = m.Name, Problem = m.Problem, Supported = m.Supported, Wmi = m.WmiInstance != null, Percent = m.Percent }).ToList();
+                        Ui(() => ApplyBrightViews(views));
+                    }
+
+                    if (value >= 0 && list != null)
+                    {
+                        var failed = new List<string>();
+                        var done = new List<int>();
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            if (target >= 0 && target != i) continue;
+                            var m = list[i];
+                            if (!m.Supported) continue;
+                            if (Brightness.Set(m, value)) { m.Percent = value; done.Add(i); }
+                            else failed.Add(m.Name);
+                        }
+                        int v = value;
+                        Ui(() => BrightSetDone(done, v, failed));
+                        // a monitor needs a pause between DDC/CI messages; values that come in meanwhile
+                        // are merged and only the newest one is sent next
+                        Thread.Sleep(150);
+                    }
+                }
+            }
+            catch { }
+            finally { try { Brightness.Release(list); } catch { } }
+        }
+
+        private void ApplyBrightViews(List<BrightView> views)
+        {
+            if (IsDisposed) return;
+            brightViews = views;
+            brightRefresh.Enabled = true;
+            if (brightSel >= views.Count) brightSel = -1;
+            brightPick.Visible = views.Count > 1;
+            UpdateBrightPickText();
+            // don't jump the knob while the user is moving it
+            if (!brightSlider.Dragging && (DateTime.UtcNow - brightUserAt).TotalSeconds > 1.5) ShowBrightValue();
+            UpdateBrightStatus(null);
+        }
+
+        private void BrightSetDone(List<int> done, int value, List<string> failed)
+        {
+            if (IsDisposed) return;
+            foreach (int i in done) if (i < brightViews.Count) brightViews[i].Percent = value;
+            if (failed.Count > 0) UpdateBrightStatus(failed);
+            else UpdateBrightStatus(null);
+        }
+
+        private List<BrightView> BrightTargets()
+        {
+            if (brightSel >= 0 && brightSel < brightViews.Count) return new List<BrightView> { brightViews[brightSel] };
+            return brightViews;
+        }
+
+        private void ShowBrightValue()
+        {
+            var first = BrightTargets().FirstOrDefault(v => v.Supported && v.Percent >= 0);
+            brightSlider.Enabled = first != null;
+            if (first != null)
+            {
+                brightSlider.Value = first.Percent;
+                brightValue.Text = first.Percent + " %";
+            }
+            else brightValue.Text = "\u2013";
+        }
+
+        private void UpdateBrightStatus(List<string> failed)
+        {
+            var targets = BrightTargets();
+            if (brightViews.Count == 0) { SetBrightStatus("No screen found. Press refresh to look again.", true); return; }
+            if (failed != null && failed.Count > 0)
+            {
+                SetBrightStatus(string.Join(", ", failed.ToArray()) + " did" +
+                    " not accept the change. Check that DDC/CI is turned on in the monitor's own menu.", true);
+                return;
+            }
+            var ok = targets.Where(v => v.Supported).ToList();
+            var bad = targets.Where(v => !v.Supported).ToList();
+            if (ok.Count == 0)
+            {
+                var b = bad.FirstOrDefault();
+                SetBrightStatus((targets.Count > 1 ? "None of your screens can be changed. " : (b != null ? b.Name + ": " : "")) +
+                                (b != null && b.Problem != null ? b.Problem : "Brightness can't be changed on this screen."), true);
+                return;
+            }
+            if (bad.Count > 0)
+            {
+                SetBrightStatus("Not supported: " + string.Join(", ", bad.Select(v => v.Name).ToArray()) +
+                                ". Turn on DDC/CI in that monitor's own menu, then press refresh.", true);
+                return;
+            }
+            if (ok.Count == 1)
+                SetBrightStatus(ok[0].Name + (ok[0].Wmi ? "  \u00B7  built-in screen" : "  \u00B7  sent to the monitor over DDC/CI"), false);
+            else
+                SetBrightStatus("Changes all " + ok.Count + " screens together. Pick one screen with the button above.", false);
+        }
+
+        private void SetBrightStatus(string text, bool warn)
+        {
+            brightStatus.Text = text;
+            brightStatus.ForeColor = warn ? Theme.Amber : Theme.Faint;
+        }
+
+        private void UpdateBrightPickText()
+        {
+            string t = brightSel >= 0 && brightSel < brightViews.Count ? brightViews[brightSel].Name : "All screens";
+            if (t.Length > 16) t = t.Substring(0, 15) + "\u2026";
+            brightPick.Text = t;
+        }
+
+        private void ShowBrightPicker()
+        {
+            var menu = new ContextMenuStrip
+            {
+                Renderer = new DarkMenuRenderer(),
+                Font = Theme.F(9.5f),
+                ShowImageMargin = false,
+                BackColor = Theme.Surface,
+                ForeColor = Theme.Text,
+                Padding = new Padding(2, 4, 2, 4)
+            };
+            Action<string, int> add = (text, idx) =>
+            {
+                var mi = new ToolStripMenuItem((brightSel == idx ? "\u2713  " : "     ") + text, null, (s, e) =>
+                {
+                    brightSel = idx;
+                    UpdateBrightPickText();
+                    ShowBrightValue();
+                    UpdateBrightStatus(null);
+                }) { Padding = new Padding(8, 5, 8, 5), ForeColor = Theme.Text };
+                menu.Items.Add(mi);
+            };
+            add("All screens", -1);
+            menu.Items.Add(new ToolStripSeparator());
+            for (int i = 0; i < brightViews.Count; i++)
+            {
+                var v = brightViews[i];
+                add(v.Name + (v.Supported ? "" : "  (not supported)"), i);
+            }
+            menu.Closed += (s, e) => BeginInvoke(new Action(menu.Dispose));
+            menu.Show(brightPick, new Point(0, brightPick.Height));
+        }
+
+        private void StopBrightness()
+        {
+            brightStop = true;
+            brightWake.Set();
+            if (brightThread != null) Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= BrightDisplaysChanged;
+        }
+
         private Control BuildPowerPage()
         {
             var page = NewPage();
@@ -3470,9 +4296,10 @@ namespace StopProcessing
             body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             body.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 330F));
 
-            var left = Table(1, 2, Theme.Bg);
+            var left = Table(1, 3, Theme.Bg);
             left.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             left.RowStyles.Add(new RowStyle(SizeType.Absolute, 118F));
+            left.RowStyles.Add(new RowStyle(SizeType.Absolute, 128F));
             left.Margin = new Padding(0, 0, 14, 0);
 
             var checksCard = new Card { Dock = DockStyle.Fill, Padding = new Padding(8, 14, 8, 8), Margin = new Padding(0, 0, 0, 14) };
@@ -3518,6 +4345,7 @@ namespace StopProcessing
 
             left.Controls.Add(checksCard, 0, 0);
             left.Controls.Add(noteCard, 0, 1);
+            left.Controls.Add(BuildBrightnessCard(), 0, 2);
 
             // actions
             var card = new Card { Dock = DockStyle.Fill, Padding = new Padding(20, 18, 20, 18) };
@@ -3678,7 +4506,9 @@ namespace StopProcessing
 
         private void CheckPowerAsync()
         {
-            if (isPowerBusy) return;
+            if (isPowerBusy || powerChecking) return; // one check at a time (each one runs powershell + powercfg)
+            powerChecking = true;
+            recheckButton.Enabled = false;
             foreach (var r in new[] { rowNicWake, rowFastStartup, rowWakeTimers, rowWakeDevices, rowMaintenance, rowArso, rowAutoReboot })
                 r.SetState(CheckState2.Unknown, "Checking\u2026");
 
@@ -3694,6 +4524,8 @@ namespace StopProcessing
 
                 Ui(() =>
                 {
+                    powerChecking = false;
+                    if (!isPowerBusy) recheckButton.Enabled = true;
                     int risks = 0;
                     int nicOn = nic.Count(x => x.Value != "0");
                     if (nic.Count == 0) rowNicWake.SetState(CheckState2.Ok, "Not supported");
@@ -4539,7 +5371,7 @@ namespace StopProcessing
                     installUpdateButton.Enabled = true;
                     RefreshTrayUpdateItem();
 
-                    if (isStopping || isCleaning) return; // don't interrupt a running job
+                    if (isStopping || CleanRunning) return; // don't interrupt a running job
 
                     if (!Visible)
                     {
@@ -4723,7 +5555,7 @@ namespace StopProcessing
         {
             int code;
             if (preShutdownClean) return; // already cleaning and shutting down
-            if (!clean || isCleaning)
+            if (!clean || CleanRunning)
             {
                 Native.Run("shutdown.exe", "/s /f /t 0", out code);
                 return;
@@ -5060,32 +5892,32 @@ namespace StopProcessing
                 long limit = settings.AlertRamGb * 1024L * 1024L * 1024L;
                 var now = DateTime.UtcNow;
                 var alive = new HashSet<int>();
-                foreach (var p in Process.GetProcesses())
+                foreach (var p in FastProcs.Snapshot())
                 {
                     try
                     {
-                        int pid = p.Id;
+                        int pid = p.Pid;
                         alive.Add(pid);
                         if (pid <= 4 || pid == myPid) continue;
-                        int session = -1;
-                        try { session = p.SessionId; } catch { }
+                        int session = p.Session;
                         if (session != mySession) continue;
-                        string name = p.ProcessName;
-                        string path;
-                        if (!pathCache.TryGetValue(pid, out path)) path = ExePath(pid);
+                        string name = p.Name;
+                        // only processes that could trigger an alert need their path (one handle each, cached)
+                        bool heavy = (ram && p.WorkingSet > limit) || cpu;
+                        if (!heavy) continue;
+                        if (criticalSet.Contains(name)) continue;
+                        string path = CachedPath(pid, p.Created);
                         if (IsProtected(new ProcRow { Pid = pid, Name = name, Path = path, Session = session })) continue;
 
                         if (ram)
                         {
-                            long mem = 0;
-                            try { mem = p.WorkingSet64; } catch { }
+                            long mem = p.WorkingSet;
                             if (mem > limit)
                                 Alert(name, "High memory use", name + " is using " + Theme.FormatBytes(mem) + " of RAM.", now);
                         }
                         if (cpu)
                         {
-                            TimeSpan used;
-                            try { used = p.TotalProcessorTime; } catch { continue; }
+                            TimeSpan used = new TimeSpan(p.CpuTicks);
                             List<CpuSample> list;
                             if (!alertCpu.TryGetValue(pid, out list)) { list = new List<CpuSample>(); alertCpu[pid] = list; }
                             list.Add(new CpuSample { T = now, Cpu = used });
@@ -5101,9 +5933,9 @@ namespace StopProcessing
                         }
                     }
                     catch { }
-                    finally { p.Dispose(); }
                 }
                 foreach (var dead in alertCpu.Keys.Where(k => !alive.Contains(k)).ToList()) alertCpu.Remove(dead);
+                ForgetDeadPaths(alive);
             }
             catch { }
             finally { Interlocked.Exchange(ref alertBusy, 0); }
@@ -5137,7 +5969,7 @@ namespace StopProcessing
                 return;
             }
 
-            if ((isStopping || isCleaning) && !systemClosing)
+            if ((isStopping || CleanRunning) && !systemClosing)
             {
                 int r = ThemedDialog.Show(this, "Still working",
                     "A run is still in progress. Close anyway?", new[] { "Close", "Keep open" }, 1, Theme.Amber);
@@ -5146,6 +5978,7 @@ namespace StopProcessing
             if (stopCancel != null) stopCancel.Cancel();
             if (refreshTimer != null) refreshTimer.Stop();
             if (alertTimer != null) { try { alertTimer.Dispose(); } catch { } }
+            StopBrightness();
             if (schedTimer != null) schedTimer.Stop();
             if (tray != null) { tray.Visible = false; tray.Dispose(); }
             base.OnFormClosing(e);
@@ -5335,6 +6168,7 @@ namespace StopProcessing
             inner.Controls.Add(cancelBtn);
 
             debounce = new System.Windows.Forms.Timer { Interval = 600 };
+            FormClosed += (s, e) => debounce.Dispose();
             debounce.Tick += (s, e) => { debounce.Stop(); Scan(); };
             pathBox.TextChanged += (s, e) => { deleteBtn.Enabled = false; debounce.Stop(); debounce.Start(); };
             KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape && !deleting) Close(); };
@@ -5349,6 +6183,7 @@ namespace StopProcessing
         {
             if (deleting) { e.Cancel = true; return; } // never leave half-way
             debounce.Stop();
+            Interlocked.Increment(ref scanId); // a size scan still walking the disk stops now
             base.OnFormClosing(e);
         }
 
@@ -5361,12 +6196,27 @@ namespace StopProcessing
             }
         }
 
+        private static readonly string[] RootSystemNames =
+        {
+            "Boot", "bootmgr", "BOOTNXT", "BOOTSECT.BAK", "Recovery", "EFI", "System Volume Information", "Config.Msi",
+            "pagefile.sys", "hiberfil.sys", "swapfile.sys", "Documents and Settings", "MSOCache"
+        };
+
         /// Returns why a path must not be wiped, or null if it's allowed.
         public static string BlockedReason(string full)
         {
             string f = full.TrimEnd('\\');
             string root = (Path.GetPathRoot(f) ?? "").TrimEnd('\\');
             if (string.Equals(f, root, StringComparison.OrdinalIgnoreCase)) return "That is a whole drive.";
+
+            // boot, recovery and restore-point folders sit at the top of a drive, outside C:\Windows
+            if (f.Length > root.Length + 1)
+            {
+                string top = f.Substring(root.Length + 1).Split('\\')[0];
+                if (top.StartsWith("$")) return "This is a Windows system folder.";
+                foreach (var n in RootSystemNames)
+                    if (top.Equals(n, StringComparison.OrdinalIgnoreCase)) return "This is a Windows system folder.";
+            }
 
             string win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
             string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -5428,6 +6278,7 @@ namespace StopProcessing
                 string rest = f.Substring(users.TrimEnd('\\').Length + 1);
                 string owner = rest.Split('\\')[0];
                 if (!owner.Equals("Public", StringComparison.OrdinalIgnoreCase)) return "This belongs to another user of this PC.";
+                if (rest.IndexOf('\\') < 0) return "This is the shared Public folder of every user."; // its subfolders stay allowed
             }
             return null;
         }
@@ -5494,6 +6345,7 @@ namespace StopProcessing
             string full;
             try { full = Path.GetFullPath(raw).TrimEnd('\\'); }
             catch { error = "That path isn't valid."; return null; }
+            if (full.StartsWith(@"\\")) { error = "Network folders can't be deleted here. Use a folder on this PC."; return null; }
             if (!File.Exists(full) && !Directory.Exists(full)) { error = "Nothing found at that path."; return null; }
             string blocked = BlockedReason(full);
             if (blocked == null)
@@ -5540,10 +6392,10 @@ namespace StopProcessing
             var th = new Thread(() =>
             {
                 long size = 0;
-                int files = 0, folders = 0;
+                int files = 0, folders = 0, lastPosted = 0;
                 var stack = new Stack<string>();
                 stack.Push(full);
-                while (stack.Count > 0 && id == scanId)
+                while (stack.Count > 0 && id == Thread.VolatileRead(ref scanId))
                 {
                     string d = stack.Pop();
                     try
@@ -5561,8 +6413,9 @@ namespace StopProcessing
                         }
                     }
                     catch { }
-                    if (files % 3000 == 0)
+                    if (files - lastPosted >= 3000) // not once per folder while the count stands still
                     {
+                        lastPosted = files;
                         int fc = files;
                         Post(() => { if (id == scanId) info.Text = "Calculating size\u2026 " + fc.ToString("N0") + " files so far"; });
                     }
@@ -5755,8 +6608,9 @@ namespace StopProcessing
 
         private int Ask(string title, string message, string[] buttons, int primary, Color accent)
         {
-            if (IsDisposed) return -1;
-            return (int)Invoke(new Func<int>(() => ThemedDialog.Show(this, title, message, buttons, primary, accent, buttons.Length - 1)));
+            if (IsDisposed || !IsHandleCreated) return -1;
+            try { return (int)Invoke(new Func<int>(() => IsDisposed ? -1 : ThemedDialog.Show(this, title, message, buttons, primary, accent, buttons.Length - 1))); }
+            catch { return -1; }
         }
 
         private static void TryDelete(string full, bool isDir, bool keep)
@@ -5769,6 +6623,9 @@ namespace StopProcessing
                 Native.Run("cmd.exe", "/c del /f /q /a \"\\\\?\\" + full + "\"", out code);
                 return;
             }
+            // "attrib /s" walks INTO junctions and would change files outside this folder:
+            // a tree with links is deleted by ManagedDelete, which removes links without following them
+            if (HasLinkInside(full)) { ManagedDelete(full, true, keep); return; }
             // clear read-only / hidden / system flags so nothing blocks the delete
             Native.Run("cmd.exe", "/c attrib -r -s -h \"" + full + "\\*\" /s /d", out code);
             if (keep)

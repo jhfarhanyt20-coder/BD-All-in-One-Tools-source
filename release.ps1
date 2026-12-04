@@ -56,7 +56,7 @@ $cs = $cs -replace 'AssemblyFileVersion\("[\d\.]+"\)', "AssemblyFileVersion(`"$V
 # 2. build the app
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:winexe /optimize+ `
     /out:StopProcessing.exe /win32manifest:app.manifest /win32icon:app.ico `
-    /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll StopProcessing.cs
+    /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Management.dll StopProcessing.cs
 if ($LASTEXITCODE -ne 0) { git checkout -- StopProcessing.cs 2>$null; throw "Build failed" }
 
 # 3. build the installer
