@@ -26,6 +26,7 @@ Once it's installed, the app updates itself. You don't need to download new vers
 - Shows running processes live, with CPU, memory and a status for each one.
 - **Stop All Processes** closes apps one at a time and shows the progress. Apps with a window get a moment to close cleanly, the rest are ended.
 - **Right-click** any process to stop just that one, stop all copies of it, or open its file location.
+- **CPU history:** when the whole PC goes over 80% CPU, the app notes the time and the programs that caused it. Click the **CPU LOAD** card to see the list.
 - **Windows system processes are never touched.**
 - **No questions asked:** everything you started (browsers, editors, `node`, `bun`, terminals...) is stopped one by one in a single click. Windows processes and services are never touched.
 - Optional **"Shut down PC when finished"**, with a 15-second cancel window.

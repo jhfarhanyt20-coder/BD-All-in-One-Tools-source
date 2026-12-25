@@ -2279,7 +2279,7 @@ namespace StopProcessing
 
         // processes page
         private PageHeader procHeader;
-        private DataGridView grid;
+        private ProcList grid;
         private FlatButton stopButton;
         private CheckToggle shutdownAfter;
         private SlimBar stopProgress;
@@ -2460,6 +2460,7 @@ namespace StopProcessing
                 allowVisible = true;
                 if (startInTray)
                 {
+                    onScreen = false;
                     if (!IsHandleCreated) CreateHandle();
                     value = false;
                     if (justUpdated)
@@ -2480,8 +2481,11 @@ namespace StopProcessing
 
         public void ShowFromTray(int page)
         {
+            Whole.Set(this, true);
             Show();
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Whole.PaintNow(this);
+            Whole.Set(this, false);
             if (page >= 0) ShowPage(page);
             Activate();
             BringToFront();
@@ -2573,11 +2577,24 @@ namespace StopProcessing
             }
         }
 
+        private bool sizing;
+
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == WM_SHOWME && WM_SHOWME != 0)
             {
                 ShowFromTray(-1);
+                return;
+            }
+            if (m.Msg == 0x231) sizing = true;       // WM_ENTERSIZEMOVE
+            else if (m.Msg == 0x232) sizing = false; // WM_EXITSIZEMOVE
+            else if (m.Msg == 0x47 && sizing && contentHost != null) // WM_WINDOWPOSCHANGED
+            {
+                var before = contentHost.Size;
+                Whole.Quiet(contentHost, true);
+                try { base.WndProc(ref m); }
+                finally { Whole.Quiet(contentHost, false); }
+                if (contentHost.Size != before) { contentHost.Invalidate(true); Whole.PaintNow(this); }
                 return;
             }
             if (m.Msg == 0x84 && WindowState == FormWindowState.Normal)
@@ -2684,6 +2701,7 @@ namespace StopProcessing
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
+            onScreen = Visible && WindowState != FormWindowState.Minimized;
             if (maxButton != null)
             {
                 maxButton.Glyph = WindowState == FormWindowState.Maximized ? "\uE923" : "\uE922";
@@ -2696,8 +2714,11 @@ namespace StopProcessing
         {
             if (idx == currentPage) return;
             currentPage = idx;
-            for (int i = 0; i < pages.Count; i++) pages[i].Visible = i == idx;
-            for (int i = 0; i < navItems.Count; i++) navItems[i].Selected = i == idx;
+            Whole.Change(this, contentHost, () =>
+            {
+                for (int i = 0; i < pages.Count; i++) pages[i].Visible = i == idx;
+                for (int i = 0; i < navItems.Count; i++) navItems[i].Selected = i == idx;
+            });
 
             if (idx == 1 && !scannedOnce) { scannedOnce = true; StartScan(); }
             if (idx == 2 && !powerCheckedOnce) { powerCheckedOnce = true; CheckPowerAsync(); }
@@ -2807,6 +2828,9 @@ namespace StopProcessing
             statCpu = new StatCard("CPU LOAD", "0 %", "all processes combined", Theme.Amber);
             statMem = new StatCard("MEMORY IN USE", "0 MB", "working set total", Theme.Green);
             statStoppable = new StatCard("STOPPABLE", "0", "apps that can be closed", Theme.Red);
+            statCpu.Cursor = Cursors.Hand;
+            statCpu.Click += (s, e) => { using (var f = new CpuHistoryForm()) f.ShowDialog(this); UpdateCpuHint(); };
+            UpdateCpuHint();
             var sc = new[] { statProc, statCpu, statMem, statStoppable };
             for (int i = 0; i < 4; i++)
             {
@@ -2833,118 +2857,16 @@ namespace StopProcessing
             return page;
         }
 
+        /// Once a busy moment was noted, the CPU card says it can be opened.
+        private void UpdateCpuHint()
+        {
+            statCpu.Hint = CpuHistory.Count > 0 ? "click to see what raised it" : "all processes combined";
+        }
+
         private void BuildGrid()
         {
-            grid = new DataGridView
-            {
-                Dock = DockStyle.Fill,
-                BackgroundColor = Theme.Card,
-                BorderStyle = BorderStyle.None,
-                GridColor = Color.FromArgb(38, 43, 51),
-                ReadOnly = true,
-                AllowUserToAddRows = false,
-                AllowUserToDeleteRows = false,
-                AllowUserToResizeRows = false,
-                AllowUserToResizeColumns = false,
-                AllowUserToOrderColumns = false,
-                RowHeadersVisible = false,
-                MultiSelect = false,
-                SelectionMode = DataGridViewSelectionMode.FullRowSelect,
-                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
-                ColumnHeadersHeight = 36,
-                ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing,
-                ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None,
-                EnableHeadersVisualStyles = false,
-                CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal,
-                Margin = new Padding(0)
-            };
-            grid.RowTemplate.Height = 30;
-
-            grid.ColumnHeadersDefaultCellStyle = new DataGridViewCellStyle
-            {
-                BackColor = Theme.Card,
-                ForeColor = Theme.Faint,
-                Font = Theme.Semi(8.5f),
-                SelectionBackColor = Theme.Card,
-                SelectionForeColor = Theme.Faint,
-                Alignment = DataGridViewContentAlignment.MiddleLeft,
-                Padding = new Padding(8, 0, 8, 0)
-            };
-            grid.DefaultCellStyle = new DataGridViewCellStyle
-            {
-                BackColor = Theme.Card,
-                ForeColor = Theme.Soft,
-                SelectionBackColor = Color.FromArgb(40, 52, 74),
-                SelectionForeColor = Color.White,
-                Font = Theme.F(9.5f),
-                Padding = new Padding(8, 0, 8, 0)
-            };
-            grid.AlternatingRowsDefaultCellStyle = new DataGridViewCellStyle { BackColor = Color.FromArgb(32, 36, 44) };
-
-            AddColumn("Process", "PROCESS", 300);
-            AddColumn("PID", "PID", 70);
-            AddColumn("CPU %", "CPU", 70);
-            AddColumn("Memory", "MEMORY", 95);
-            AddColumn("Role", "STATUS", 120);
-
-            try
-            {
-                typeof(DataGridView).GetProperty("DoubleBuffered", BindingFlags.Instance | BindingFlags.NonPublic)
-                    .SetValue(grid, true, null);
-            }
-            catch { }
-
-            grid.CellPainting += Grid_CellPainting;
+            grid = new ProcList { Dock = DockStyle.Fill };
             BuildProcessMenu();
-            grid.HandleCreated += (s, e) =>
-            {
-                foreach (Control c in grid.Controls)
-                    if (c is ScrollBar) Native.DarkScroll(c);
-            };
-        }
-
-        private void AddColumn(string name, string header, int weight)
-        {
-            var col = new DataGridViewTextBoxColumn
-            {
-                HeaderText = header,
-                Name = name,
-                SortMode = DataGridViewColumnSortMode.NotSortable,
-                FillWeight = weight
-            };
-            if (name == "CPU %" || name == "Memory" || name == "PID")
-            {
-                col.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
-                col.HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleRight;
-                col.DefaultCellStyle.Font = Theme.Mono(9f);
-            }
-            grid.Columns.Add(col);
-        }
-
-        private void Grid_CellPainting(object sender, DataGridViewCellPaintingEventArgs e)
-        {
-            if (e.RowIndex < 0 || e.ColumnIndex != grid.Columns["Role"].Index) return;
-            e.PaintBackground(e.CellBounds, true);
-
-            string role = Convert.ToString(e.Value);
-            string text;
-            Color c;
-            if (role == "SYSTEM PROTECTED") { text = "Protected"; c = Theme.Green; }
-            else if (role == "CONFIRM") { text = "Ask first"; c = Theme.Amber; }
-            else if (role == "KEPT") { text = "Kept"; c = Theme.Blue; }
-            else { text = "Stoppable"; c = Theme.Muted; }
-
-            var g = e.Graphics;
-            var f = Theme.Semi(8f);
-            Size ts = TextRenderer.MeasureText(g, text, f, Size.Empty, TextFormatFlags.NoPadding);
-            var pill = new Rectangle(e.CellBounds.X + 8, e.CellBounds.Y + (e.CellBounds.Height - 20) / 2, ts.Width + 18, 20);
-            var old = g.SmoothingMode;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            Theme.FillRound(g, Color.FromArgb(38, c), pill, 10);
-            g.SmoothingMode = old;
-            TextRenderer.DrawText(g, text, f, pill, c,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-            e.Handled = true;
         }
 
         private Control BuildStopCard()
@@ -3115,44 +3037,16 @@ namespace StopProcessing
         /// Updates the grid in place (no clearing), so it doesn't flicker or lose the selection.
         private void ApplySnapshot(Snapshot snap)
         {
-            int selectedPid = -1;
-            if (grid.SelectedRows.Count > 0 && grid.SelectedRows[0].Tag is int) selectedPid = (int)grid.SelectedRows[0].Tag;
-
-            int n = snap.Rows.Count;
-            if (grid.Rows.Count < n) grid.Rows.Add(n - grid.Rows.Count);
-            while (grid.Rows.Count > n) grid.Rows.RemoveAt(grid.Rows.Count - 1);
-
-            int reselect = -1;
-            for (int i = 0; i < n; i++)
+            grid.SetItems(snap.Rows.Select(r => new ProcItem
             {
-                var r = snap.Rows[i];
-                var row = grid.Rows[i];
-                row.Tag = r.Pid;
-                SetCell(row, 0, r.Name);
-                SetCell(row, 1, r.Pid.ToString());
-                SetCell(row, 2, r.Cpu.ToString("0.0"));
-                SetCell(row, 3, Theme.FormatBytes(r.Memory));
-                SetCell(row, 4, r.Role);
-                Color fc = r.Role == "SYSTEM PROTECTED" ? Theme.Muted : Theme.Soft;
-                if (row.DefaultCellStyle.ForeColor != fc) row.DefaultCellStyle.ForeColor = fc;
-                if (r.Pid == selectedPid) reselect = i;
-            }
-            if (reselect >= 0 && !grid.Rows[reselect].Selected)
-            {
-                grid.ClearSelection();
-                grid.Rows[reselect].Selected = true;
-            }
-            else if (reselect < 0 && grid.SelectedRows.Count > 0) grid.ClearSelection();
+                Pid = r.Pid, Name = r.Name, Cpu = r.Cpu.ToString("0.0"), Memory = Theme.FormatBytes(r.Memory), Role = r.Role
+            }).ToList());
 
             statProc.Value = snap.Total.ToString();
             statCpu.Value = Math.Min(100, snap.Cpu).ToString("0") + " %";
             statMem.Value = Theme.FormatBytes(snap.Memory);
             statStoppable.Value = snap.Stoppable.ToString();
-        }
-
-        private static void SetCell(DataGridViewRow row, int col, string value)
-        {
-            if (!string.Equals(row.Cells[col].Value as string, value)) row.Cells[col].Value = value;
+            UpdateCpuHint();
         }
 
         private double SampleCpu(int pid, long cpuTicks, DateTime now)
@@ -3211,21 +3105,14 @@ namespace StopProcessing
                 ForeColor = Theme.Text,
                 Padding = new Padding(2, 4, 2, 4)
             };
-            grid.CellMouseDown += (s, e) =>
-            {
-                if (e.Button != MouseButtons.Right || e.RowIndex < 0) return;
-                grid.ClearSelection();
-                grid.Rows[e.RowIndex].Selected = true;
-                ShowProcessMenu(grid.Rows[e.RowIndex]);
-            };
+            grid.RowMenu += ShowProcessMenu;
         }
 
-        private void ShowProcessMenu(DataGridViewRow row)
+        private void ShowProcessMenu(ProcItem row)
         {
-            if (!(row.Tag is int)) return;
-            int pid = (int)row.Tag;
-            string name = Convert.ToString(row.Cells[0].Value);
-            bool prot = Convert.ToString(row.Cells[4].Value) == "SYSTEM PROTECTED";
+            int pid = row.Pid;
+            string name = row.Name;
+            bool prot = row.Protected;
             PathEntry pe;
             string path = pathCache.TryGetValue(pid, out pe) ? pe.Path : ExePath(pid);
 
@@ -3242,15 +3129,12 @@ namespace StopProcessing
                 var stop = new ToolStripMenuItem("Stop this process", null, (s, e) => StopPids(new List<int> { pid }, name))
                 { Padding = new Padding(8, 5, 8, 5), ForeColor = Theme.Red };
                 procMenu.Items.Add(stop);
-                int same = grid.Rows.Cast<DataGridViewRow>().Count(r =>
-                    Convert.ToString(r.Cells[0].Value) == name && Convert.ToString(r.Cells[4].Value) != "SYSTEM PROTECTED");
+                int same = grid.Items.Count(r => r.Name == name && !r.Protected);
                 if (same > 1)
                 {
                     procMenu.Items.Add(new ToolStripMenuItem("Stop all \"" + name + "\" (" + same + ")", null, (s, e) =>
                     {
-                        var pids = grid.Rows.Cast<DataGridViewRow>()
-                            .Where(r => Convert.ToString(r.Cells[0].Value) == name && Convert.ToString(r.Cells[4].Value) != "SYSTEM PROTECTED" && r.Tag is int)
-                            .Select(r => (int)r.Tag).ToList();
+                        var pids = grid.Items.Where(r => r.Name == name && !r.Protected).Select(r => r.Pid).ToList();
                         StopPids(pids, name);
                     }) { Padding = new Padding(8, 5, 8, 5), ForeColor = Theme.Red });
                 }
@@ -3528,7 +3412,7 @@ namespace StopProcessing
 
             // left: list of locations
             var listCard = new Card { Dock = DockStyle.Fill, Padding = new Padding(10, 14, 10, 10), Margin = new Padding(0, 0, 14, 0) };
-            var listHost = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, AutoScroll = true };
+            var listHost = new SmoothPanel { Dock = DockStyle.Fill, BackColor = Theme.Card };
             for (int i = cleanTargets.Count - 1; i >= 0; i--)
             {
                 var t = cleanTargets[i];
@@ -4303,7 +4187,7 @@ namespace StopProcessing
             left.Margin = new Padding(0, 0, 14, 0);
 
             var checksCard = new Card { Dock = DockStyle.Fill, Padding = new Padding(8, 14, 8, 8), Margin = new Padding(0, 0, 0, 14) };
-            var checksHost = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, AutoScroll = true };
+            var checksHost = new SmoothPanel { Dock = DockStyle.Fill, BackColor = Theme.Card };
             rowNicWake = new StatusRow("\uE839", "Network card can power the PC on",
                 "Wake-on-LAN keeps the network card awake after shutdown and turns the PC back on");
             rowFastStartup = new StatusRow("\uE945", "Fast Startup",
@@ -5433,7 +5317,7 @@ namespace StopProcessing
         /// Hosts a page body so it scrolls instead of being cut off when the window is small.
         private static Control ScrollHost(Control content, int minHeight)
         {
-            var host = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Bg, AutoScroll = true, Margin = new Padding(0), Padding = new Padding(0) };
+            var host = new SmoothPanel { Dock = DockStyle.Fill, BackColor = Theme.Bg, Margin = new Padding(0), Padding = new Padding(0) };
             content.Dock = DockStyle.None;
             content.Margin = new Padding(0);
             host.Controls.Add(content);
@@ -5868,7 +5752,7 @@ namespace StopProcessing
             gt.Controls.Add(cpuToggle, 0, 6);
         }
 
-        // ---- resource alerts: a background check every 10 seconds
+        // ---- resource alerts, CPU history and low memory in the tray: a background check every 5 seconds
 
         private System.Threading.Timer alertTimer;
         private int alertBusy;
@@ -5878,7 +5762,7 @@ namespace StopProcessing
 
         private void StartAlerts()
         {
-            alertTimer = new System.Threading.Timer(_ => CheckResources(), null, 15000, 10000);
+            alertTimer = new System.Threading.Timer(_ => CheckResources(), null, 15000, 5000);
         }
 
         private void CheckResources()
@@ -5887,12 +5771,15 @@ namespace StopProcessing
             try
             {
                 if (IsDisposed) return;
+                var procs = FastProcs.Snapshot();
+                CpuHistory.Sample(procs, ReadableName);
+                TrimWhenHidden(procs);
                 bool ram = settings.AlertRam, cpu = settings.AlertCpu;
                 if (!ram && !cpu) { alertCpu.Clear(); return; }
                 long limit = settings.AlertRamGb * 1024L * 1024L * 1024L;
                 var now = DateTime.UtcNow;
                 var alive = new HashSet<int>();
-                foreach (var p in FastProcs.Snapshot())
+                foreach (var p in procs)
                 {
                     try
                     {
@@ -5941,6 +5828,51 @@ namespace StopProcessing
             finally { Interlocked.Exchange(ref alertBusy, 0); }
         }
 
+        private readonly Dictionary<string, string> readableNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        /// "HD-Player" alone says little, "HD-Player (BlueStacks)" does.
+        private string ReadableName(ProcInfo p)
+        {
+            if (p.Pid <= 4) return "Windows (System)";
+            string text;
+            if (readableNames.TryGetValue(p.Name, out text)) return text;
+            text = p.Name;
+            try
+            {
+                string path = CachedPath(p.Pid, p.Created);
+                if (path.Length > 0)
+                {
+                    string d = (FileVersionInfo.GetVersionInfo(path).FileDescription ?? "").Trim();
+                    if (d.Length > 0 && d.Length <= 48 && d.IndexOf(p.Name, StringComparison.OrdinalIgnoreCase) < 0) text = p.Name + " (" + d + ")";
+                    else if (d.Length > 0 && d.Length <= 48) text = d;
+                }
+            }
+            catch { }
+            readableNames[p.Name] = text;
+            return text;
+        }
+
+        private volatile bool onScreen = true;
+        private DateTime lastTrim = DateTime.MinValue;
+
+        /// Nobody sees the window: give the memory it needed for drawing back to Windows.
+        private void TrimWhenHidden(List<ProcInfo> procs)
+        {
+            if (onScreen || isStopping || isCleaning || isUpdating) return;
+            var me = procs.FirstOrDefault(p => p.Pid == myPid);
+            if (me == null || me.WorkingSet < 16L * 1024 * 1024 || (DateTime.UtcNow - lastTrim).TotalSeconds < 60) return;
+            lastTrim = DateTime.UtcNow;
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            using (var self = Process.GetCurrentProcess()) EmptyWorkingSet(self.Handle);
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            onScreen = Visible && WindowState != FormWindowState.Minimized;
+        }
+
         /// At most one alert per process name every 30 minutes.
         private void Alert(string name, string title, string text, DateTime now)
         {
@@ -5978,6 +5910,7 @@ namespace StopProcessing
             if (stopCancel != null) stopCancel.Cancel();
             if (refreshTimer != null) refreshTimer.Stop();
             if (alertTimer != null) { try { alertTimer.Dispose(); } catch { } }
+            CpuHistory.Flush();
             StopBrightness();
             if (schedTimer != null) schedTimer.Stop();
             if (tray != null) { tray.Visible = false; tray.Dispose(); }
@@ -6042,6 +5975,8 @@ namespace StopProcessing
             RenameOldBrand();
 
             Application.EnableVisualStyles();
+            // keep the drawing buffer: by default every larger control makes a new one for each paint
+            BufferedGraphicsManager.Current.MaximumBuffer = new Size(4096, 2304);
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new MainForm());
             GC.KeepAlive(singleInstance);
@@ -6906,12 +6841,685 @@ namespace StopProcessing
         }
     }
 
+    // ---------------- smooth painting and scrolling ----------------
+
+    /// Shows a window change in one go. Windows normally paints every control straight to the
+    /// screen one after the other; while "composited" they are drawn together off screen first.
+    static class Whole
+    {
+        [DllImport("user32.dll", EntryPoint = "GetWindowLong")]
+        private static extern int GetWindowLong(IntPtr h, int index);
+        [DllImport("user32.dll", EntryPoint = "SetWindowLong")]
+        private static extern int SetWindowLong(IntPtr h, int index, int value);
+        [DllImport("user32.dll")]
+        private static extern bool RedrawWindow(IntPtr h, IntPtr rect, IntPtr region, uint flags);
+
+        private const int GWL_EXSTYLE = -20;
+        public const int WS_EX_COMPOSITED = 0x02000000;
+
+        public static void Set(Form f, bool on)
+        {
+            if (!f.IsHandleCreated) return;
+            int ex = GetWindowLong(f.Handle, GWL_EXSTYLE);
+            int want = on ? ex | WS_EX_COMPOSITED : ex & ~WS_EX_COMPOSITED;
+            if (want != ex) SetWindowLong(f.Handle, GWL_EXSTYLE, want);
+        }
+
+        public static void PaintNow(Form f)
+        {
+            if (f.IsHandleCreated && f.Visible) RedrawWindow(f.Handle, IntPtr.Zero, IntPtr.Zero, 0x100 | 0x80); // UPDATENOW | ALLCHILDREN
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+
+        /// While quiet, moving the controls inside does not touch the screen.
+        public static void Quiet(Control c, bool on)
+        {
+            if (c.IsHandleCreated) SendMessage(c.Handle, 0xB, (IntPtr)(on ? 0 : 1), IntPtr.Zero); // WM_SETREDRAW
+        }
+
+        /// Changes what is inside "area" and shows the result as one picture: a cover hides the
+        /// area while the controls change, then shows the finished picture, then leaves. The real
+        /// controls draw the same pixels under it, so their one-by-one painting is never seen.
+        public static void Change(Form f, Control area, Action change)
+        {
+            if (!f.IsHandleCreated || !f.Visible || area.Width < 2 || area.Height < 2) { change(); return; }
+            using (var cover = new Cover { Bounds = area.ClientRectangle })
+            {
+                area.Controls.Add(cover);
+                cover.BringToFront();
+                try
+                {
+                    change();
+                    cover.BringToFront();
+                    cover.Picture = Draw(area, cover);
+                    cover.Invalidate();
+                    cover.Update();
+                }
+                finally { area.Controls.Remove(cover); }
+                PaintNow(f);
+            }
+        }
+
+        private static Bitmap Draw(Control area, Control except)
+        {
+            var bmp = new Bitmap(area.Width, area.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            using (var g = Graphics.FromImage(bmp)) g.Clear(area.BackColor);
+            foreach (Control c in area.Controls)
+                if (c != except && c.Visible && c.Width > 0 && c.Height > 0) c.DrawToBitmap(bmp, c.Bounds);
+            return bmp;
+        }
+
+        /// Paints nothing until it has a picture, so the old content stays visible meanwhile.
+        private class Cover : Control
+        {
+            private Bitmap picture;
+
+            public Bitmap Picture
+            {
+                get { return picture; }
+                set { picture = value; SetStyle(ControlStyles.OptimizedDoubleBuffer, true); } // reaches the screen in one copy
+            }
+
+            public Cover() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.Opaque, true); }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                if (Picture == null) return;
+                e.Graphics.CompositingMode = CompositingMode.SourceCopy;
+                e.Graphics.DrawImageUnscaled(Picture, 0, 0);
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing && Picture != null) Picture.Dispose();
+                base.Dispose(disposing);
+            }
+        }
+    }
+
+    /// Eases a scroll position to its target instead of jumping there.
+    class Glide : IDisposable
+    {
+        private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 10 };
+        private readonly Stopwatch clock = new Stopwatch();
+        private readonly Action<int> move;
+        private double pos, target;
+
+        public Glide(Action<int> move)
+        {
+            this.move = move;
+            timer.Tick += (s, e) => Step();
+        }
+
+        public bool Active { get { return timer.Enabled; } }
+        public double Target { get { return target; } }
+
+        public void To(int from, double to)
+        {
+            if (!Active) { pos = from; clock.Restart(); }
+            target = to;
+            timer.Start();
+        }
+
+        public void Stop() { timer.Stop(); }
+
+        private void Step()
+        {
+            double ms = Math.Min(22, clock.Elapsed.TotalMilliseconds);
+            clock.Restart();
+            pos += (target - pos) * (1 - Math.Exp(-ms / 45.0));
+            if (Math.Abs(target - pos) < 0.5) { pos = target; timer.Stop(); }
+            move((int)Math.Round(pos));
+        }
+
+        public void Dispose() { timer.Dispose(); }
+    }
+
+    /// A scrolling panel whose mouse wheel glides.
+    class SmoothPanel : Panel
+    {
+        private readonly Glide glide;
+
+        public SmoothPanel()
+        {
+            AutoScroll = true;
+            DoubleBuffered = true;
+            glide = new Glide(y => AutoScrollPosition = new Point(0, y));
+        }
+
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Native.DarkScroll(this); }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            int max = DisplayRectangle.Height - ClientSize.Height;
+            if (max <= 0 || !VScroll) { base.OnMouseWheel(e); return; }
+            var h = e as HandledMouseEventArgs;
+            if (h != null) h.Handled = true;
+            int now = -AutoScrollPosition.Y;
+            double from = glide.Active ? glide.Target : now;
+            glide.To(now, Math.Max(0, Math.Min(max, from - e.Delta)));
+        }
+
+        protected override void OnScroll(ScrollEventArgs se) { glide.Stop(); base.OnScroll(se); }
+
+        protected override void Dispose(bool disposing) { if (disposing) glide.Dispose(); base.Dispose(disposing); }
+    }
+
+    /// The list of the tool windows: the wheel moves row by row in quick steps, not three rows at once.
+    class SmoothGrid : DataGridView
+    {
+        private readonly Glide glide;
+
+        public SmoothGrid()
+        {
+            DoubleBuffered = true;
+            glide = new Glide(row =>
+            {
+                try { if (row >= 0 && row < RowCount && row != FirstDisplayedScrollingRowIndex) FirstDisplayedScrollingRowIndex = row; }
+                catch { glide.Stop(); } // the list was refilled or the window shrank meanwhile
+            });
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            int max = RowCount - DisplayedRowCount(false);
+            int now = FirstDisplayedScrollingRowIndex;
+            if (max <= 0 || now < 0) return;
+            var h = e as HandledMouseEventArgs;
+            if (h != null) h.Handled = true;
+            int lines = SystemInformation.MouseWheelScrollLines;
+            double step = e.Delta / 120.0 * (lines < 0 ? DisplayedRowCount(false) : lines);
+            glide.To(now, Math.Max(0, Math.Min(max, (glide.Active ? glide.Target : now) - step)));
+        }
+
+        protected override void OnScroll(ScrollEventArgs e)
+        {
+            if (e.Type == ScrollEventType.ThumbTrack) glide.Stop();
+            base.OnScroll(e);
+        }
+
+        protected override void Dispose(bool disposing) { if (disposing) glide.Dispose(); base.Dispose(disposing); }
+    }
+
+    /// Draws many short texts with plain GDI. Looks the same as TextRenderer.
+    class GdiText : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int L, T, R, B; }
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int DrawTextW(IntPtr dc, string s, int n, ref RECT r, uint format);
+        [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+        [DllImport("gdi32.dll")] private static extern int SetBkMode(IntPtr dc, int mode);
+        [DllImport("gdi32.dll")] private static extern int SetTextColor(IntPtr dc, int color);
+        [DllImport("gdi32.dll")] private static extern int IntersectClipRect(IntPtr dc, int l, int t, int r, int b);
+        [DllImport("gdi32.dll")] private static extern int SaveDC(IntPtr dc);
+        [DllImport("gdi32.dll")] private static extern bool RestoreDC(IntPtr dc, int saved);
+
+        // the theme's few fonts live as long as the app, so their GDI handles do too
+        private static readonly Dictionary<Font, IntPtr> handles = new Dictionary<Font, IntPtr>();
+        private readonly Graphics g;
+        private readonly IntPtr dc;
+        private readonly int saved;
+
+        public GdiText(Graphics g)
+        {
+            this.g = g;
+            dc = g.GetHdc();
+            saved = SaveDC(dc);
+            SetBkMode(dc, 1);
+        }
+
+        public void Clip(Rectangle r) { IntersectClipRect(dc, r.Left, r.Top, r.Right, r.Bottom); }
+
+        /// align: 0 left, 1 center, 2 right
+        public void Draw(string s, Font font, Color c, Rectangle b, int align)
+        {
+            IntPtr h;
+            if (!handles.TryGetValue(font, out h)) handles[font] = h = font.ToHfont();
+            SelectObject(dc, h);
+            SetTextColor(dc, ColorTranslator.ToWin32(c));
+            var r = new RECT { L = b.Left, T = b.Top, R = b.Right, B = b.Bottom };
+            DrawTextW(dc, s, s.Length, ref r, (uint)align | 0x4 | 0x20 | 0x800 | 0x8000); // VCENTER | SINGLELINE | NOPREFIX | END_ELLIPSIS
+        }
+
+        public void Dispose()
+        {
+            RestoreDC(dc, saved);
+            g.ReleaseHdc(dc);
+        }
+    }
+
+    class ProcItem
+    {
+        public int Pid;
+        public string Name, Cpu, Memory, Role;
+        public bool Protected { get { return Role == "SYSTEM PROTECTED"; } }
+    }
+
+    /// The live process list. Draws only the rows on screen and scrolls by pixels.
+    class ProcList : Control
+    {
+        private const int RowH = 30, HeadH = 36;
+        private static readonly string[] Heads = { "PROCESS", "PID", "CPU", "MEMORY", "STATUS" };
+        private static readonly int[] Weights = { 300, 70, 70, 95, 120 };
+        private static readonly Color Alt = Color.FromArgb(32, 36, 44), Sel = Color.FromArgb(40, 52, 74), LineC = Color.FromArgb(38, 43, 51);
+
+        private readonly VScrollBar bar = new VScrollBar { Dock = DockStyle.Right, Visible = false, TabStop = false };
+        private readonly Glide glide;
+        private List<ProcItem> items = new List<ProcItem>();
+        private int offset, selectedPid = -1;
+
+        /// Right click on a row (the row is already selected).
+        public event Action<ProcItem> RowMenu;
+
+        public ProcList()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            TabStop = true;
+            BackColor = Theme.Card;
+            Margin = new Padding(0);
+            AccessibleRole = AccessibleRole.List;
+            AccessibleName = "Processes";
+            Controls.Add(bar);
+            glide = new Glide(MoveTo);
+            bar.Scroll += (s, e) => { glide.Stop(); offset = e.NewValue; Invalidate(); };
+            bar.HandleCreated += (s, e) => Native.DarkScroll(bar);
+        }
+
+        public List<ProcItem> Items { get { return items; } }
+        public int SelectedPid { get { return selectedPid; } }
+
+        public void SetItems(List<ProcItem> list)
+        {
+            items = list;
+            if (selectedPid >= 0 && !items.Any(i => i.Pid == selectedPid)) selectedPid = -1;
+            Fit();
+            Invalidate();
+        }
+
+        private int View { get { return Math.Max(1, Height - HeadH); } }
+        private int MaxOffset { get { return Math.Max(0, items.Count * RowH - View); } }
+
+        /// Keeps the scroll bar and the position right after the list or the window changed.
+        private void Fit()
+        {
+            int max = MaxOffset;
+            if (glide.Active && glide.Target > max) glide.Stop();
+            offset = Math.Max(0, Math.Min(max, offset));
+            bar.Maximum = Math.Max(0, items.Count * RowH - 1);
+            bar.LargeChange = View;
+            bar.SmallChange = RowH;
+            bar.Value = offset;
+            if (bar.Visible != (max > 0)) bar.Visible = max > 0;
+        }
+
+        private void MoveTo(int y)
+        {
+            y = Math.Max(0, Math.Min(MaxOffset, y));
+            if (y == offset) return;
+            offset = y;
+            bar.Value = y;
+            Invalidate();
+            Update();
+        }
+
+        private int RowAt(int y)
+        {
+            if (y < HeadH) return -1;
+            int i = (y - HeadH + offset) / RowH;
+            return i < items.Count ? i : -1;
+        }
+
+        private void Select(int index)
+        {
+            if (items.Count == 0) return;
+            index = Math.Max(0, Math.Min(items.Count - 1, index));
+            selectedPid = items[index].Pid;
+            int top = index * RowH;
+            if (top < offset) { glide.Stop(); MoveTo(top); }
+            else if (top + RowH > offset + View) { glide.Stop(); MoveTo(top + RowH - View); }
+            Invalidate();
+        }
+
+        protected override void OnResize(EventArgs e) { base.OnResize(e); if (glide != null) Fit(); }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            Focus();
+            int i = RowAt(e.Y);
+            if (i < 0 || (e.Button != MouseButtons.Left && e.Button != MouseButtons.Right)) return;
+            selectedPid = items[i].Pid;
+            Invalidate();
+            if (e.Button == MouseButtons.Right && RowMenu != null) RowMenu(items[i]);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            int lines = SystemInformation.MouseWheelScrollLines;
+            double step = e.Delta / 120.0 * (lines < 0 ? View : lines * RowH);
+            glide.To(offset, Math.Max(0, Math.Min(MaxOffset, (glide.Active ? glide.Target : offset) - step)));
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            Keys k = keyData & Keys.KeyCode;
+            return k == Keys.Up || k == Keys.Down || base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            int cur = items.FindIndex(i => i.Pid == selectedPid), page = Math.Max(1, View / RowH - 1);
+            if (e.KeyCode == Keys.Down) Select(cur + 1);
+            else if (e.KeyCode == Keys.Up) Select(cur - 1);
+            else if (e.KeyCode == Keys.PageDown) Select(cur + page);
+            else if (e.KeyCode == Keys.PageUp) Select(cur - page);
+            else if (e.KeyCode == Keys.Home) Select(0);
+            else if (e.KeyCode == Keys.End) Select(items.Count - 1);
+            else if (e.KeyCode == Keys.C && e.Control && cur >= 0)
+            {
+                var r = items[cur];
+                try { Clipboard.SetText(r.Name + "\t" + r.Pid + "\t" + r.Cpu + "\t" + r.Memory + "\t" + r.Role); } catch { }
+            }
+            else return;
+            e.Handled = true;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(Theme.Card);
+            int w = Width - (bar.Visible ? bar.Width : 0), sum = Weights.Sum();
+            var x = new int[Weights.Length + 1];
+            for (int i = 0, acc = 0; i < Weights.Length; i++) { acc += Weights[i]; x[i + 1] = w * acc / sum; }
+
+            Font f = Theme.F(9.5f), mono = Theme.Mono(9f);
+            using (var alt = new SolidBrush(Alt))
+            using (var sel = new SolidBrush(Sel))
+            using (var line = new Pen(LineC))
+            {
+                for (int i = offset / RowH; i < items.Count; i++)
+                {
+                    int y = HeadH + i * RowH - offset;
+                    if (y >= Height) break;
+                    var r = items[i];
+                    bool on = r.Pid == selectedPid;
+                    if (on) g.FillRectangle(sel, 0, y, w, RowH);
+                    else if (i % 2 == 1) g.FillRectangle(alt, 0, y, w, RowH);
+                    g.DrawLine(line, 0, y + RowH - 1, w, y + RowH - 1);
+                    PillShape(g, r.Role, x[4], y);
+                }
+            }
+            using (var card = new SolidBrush(Theme.Card)) g.FillRectangle(card, 0, 0, w, HeadH);
+
+            // all text through one device context: many times faster than TextRenderer for each cell
+            using (var t = new GdiText(g))
+            {
+                for (int i = 0; i < Heads.Length; i++)
+                    t.Draw(Heads[i], Theme.Semi(8.5f), Theme.Faint, new Rectangle(x[i] + 13, 0, x[i + 1] - x[i] - 27, HeadH), i >= 1 && i <= 3 ? 2 : 0);
+                t.Clip(new Rectangle(0, HeadH, w, Height - HeadH));
+                for (int i = offset / RowH; i < items.Count; i++)
+                {
+                    int y = HeadH + i * RowH - offset;
+                    if (y >= Height) break;
+                    var r = items[i];
+                    Color c = r.Pid == selectedPid ? Color.White : r.Protected ? Theme.Muted : Theme.Soft;
+                    t.Draw(r.Name, f, c, Cell(x, 0, y), 0);
+                    t.Draw(r.Pid.ToString(), mono, c, Cell(x, 1, y), 2);
+                    t.Draw(r.Cpu, mono, c, Cell(x, 2, y), 2);
+                    t.Draw(r.Memory, mono, c, Cell(x, 3, y), 2);
+                    Color pc;
+                    string text = PillText(r.Role, out pc);
+                    t.Draw(text, Theme.Semi(8f), pc, PillBox(text, x[4], y), 1);
+                }
+            }
+        }
+
+        private static Rectangle Cell(int[] x, int col, int y)
+        {
+            return new Rectangle(x[col] + 11, y, x[col + 1] - x[col] - 23, RowH - 1);
+        }
+
+        private static string PillText(string role, out Color c)
+        {
+            if (role == "SYSTEM PROTECTED") { c = Theme.Green; return "Protected"; }
+            if (role == "CONFIRM") { c = Theme.Amber; return "Ask first"; }
+            if (role == "KEPT") { c = Theme.Blue; return "Kept"; }
+            c = Theme.Muted;
+            return "Stoppable";
+        }
+
+        private static readonly Dictionary<string, int> pillWidth = new Dictionary<string, int>();
+
+        private static Rectangle PillBox(string text, int x, int y, Graphics g = null)
+        {
+            int tw;
+            if (!pillWidth.TryGetValue(text, out tw) && g != null)
+                pillWidth[text] = tw = TextRenderer.MeasureText(g, text, Theme.Semi(8f), Size.Empty, TextFormatFlags.NoPadding).Width;
+            return new Rectangle(x + 8, y + (RowH - 20) / 2, tw + 18, 20);
+        }
+
+        private static void PillShape(Graphics g, string role, int x, int y)
+        {
+            Color c;
+            string text = PillText(role, out c);
+            var old = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Theme.FillRound(g, Color.FromArgb(38, c), PillBox(text, x, y, g), 10);
+            g.SmoothingMode = old;
+        }
+
+        protected override void Dispose(bool disposing) { if (disposing) glide.Dispose(); base.Dispose(disposing); }
+    }
+
+    // ---------------- CPU history ----------------
+
+    /// Remembers when the whole PC was busy and which programs caused it.
+    static class CpuHistory
+    {
+        public class Entry
+        {
+            public DateTime Start;
+            public double Seconds, Peak;
+            public string Causes = "";
+        }
+
+        private const double Busy = 80;      // % of the whole CPU
+        private const int Keep = 200;
+        private static readonly object gate = new object();
+        private static readonly List<Entry> list = new List<Entry>();   // newest last
+        private static bool loaded;
+
+        private static readonly Dictionary<long, long> last = new Dictionary<long, long>(); // process start time + pid -> CPU ticks
+        private static readonly Stopwatch clock = new Stopwatch();
+        private static long lastIdle, lastAll;
+
+        private static Entry open;           // the busy moment going on now
+        private static readonly Dictionary<string, double> openUse = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        private static int openSamples;
+
+        [DllImport("kernel32.dll")]
+        private static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+
+        private static string FilePath { get { return Path.Combine(AppInfo.DataDir, "cpu-history.txt"); } }
+
+        public static int Count { get { lock (gate) { Load(); return list.Count; } } }
+
+        public static List<Entry> All()
+        {
+            lock (gate)
+            {
+                Load();
+                var copy = list.Select(e => new Entry { Start = e.Start, Seconds = e.Seconds, Peak = e.Peak, Causes = e.Causes }).ToList();
+                copy.Reverse();
+                return copy;
+            }
+        }
+
+        public static void Clear()
+        {
+            lock (gate) { Load(); list.Clear(); open = null; Save(); }
+        }
+
+        /// The app is closing: keep the busy moment that is still going on.
+        public static void Flush()
+        {
+            lock (gate) { if (open != null) Save(); }
+        }
+
+        /// Called every few seconds with a fresh process snapshot. describe gives a readable name.
+        public static void Sample(List<ProcInfo> procs, Func<ProcInfo, string> describe)
+        {
+            lock (gate)
+            {
+                long idle, kernel, user;
+                if (!GetSystemTimes(out idle, out kernel, out user)) return;
+                long all = kernel + user; // kernel time already contains the idle time
+                double secs = clock.Elapsed.TotalSeconds;
+                bool first = !clock.IsRunning || secs > 60; // after sleep the numbers cover the wrong time
+                double total = all - lastAll, used = total - (idle - lastIdle);
+                lastIdle = idle;
+                lastAll = all;
+                clock.Restart();
+
+                bool busy = !first && total > 0 && used / total * 100 >= Busy;
+                var use = busy ? new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase) : null;
+                var now = new Dictionary<long, long>(procs.Count);
+                double seen = 0;
+                foreach (var p in procs)
+                {
+                    if (p.Pid == 0) continue;
+                    long key = p.Created * 31 + p.Pid, before;
+                    now[key] = p.CpuTicks;
+                    if (!busy) continue;
+                    if (!last.TryGetValue(key, out before)) before = 0; // started since the last look
+                    double pct = Math.Max(0, p.CpuTicks - before) / total * 100;
+                    seen += pct;
+                    if (pct < 3) continue;
+                    string name = describe(p);
+                    double sum;
+                    use.TryGetValue(name, out sum);
+                    use[name] = sum + pct;
+                }
+                last.Clear();
+                foreach (var kv in now) last[kv.Key] = kv.Value;
+
+                if (!busy)
+                {
+                    if (open != null) { open = null; Save(); }
+                    return;
+                }
+                double pctAll = used / total * 100;
+                if (pctAll - seen >= 15) use["Programs that opened and closed quickly"] = pctAll - seen;
+
+                Load();
+                if (open == null)
+                {
+                    open = new Entry { Start = DateTime.Now.AddSeconds(-secs) };
+                    openUse.Clear();
+                    openSamples = 0;
+                    list.Add(open);
+                    while (list.Count > Keep) list.RemoveAt(0);
+                }
+                openSamples++;
+                open.Seconds += secs;
+                open.Peak = Math.Max(open.Peak, Math.Min(100, pctAll));
+                foreach (var kv in use)
+                {
+                    double sum;
+                    openUse.TryGetValue(kv.Key, out sum);
+                    openUse[kv.Key] = sum + kv.Value;
+                }
+                open.Causes = string.Join(", ", openUse.OrderByDescending(kv => kv.Value).Take(3)
+                    .Select(kv => kv.Key + " " + Math.Min(100, kv.Value / openSamples).ToString("0") + "%").ToArray());
+                if (openSamples % 12 == 1) Save(); // at once, then about once a minute: a PC that hangs still leaves a note
+            }
+        }
+
+        private static void Load()
+        {
+            if (loaded) return;
+            loaded = true;
+            try
+            {
+                if (!File.Exists(FilePath)) return;
+                foreach (var line in File.ReadAllLines(FilePath))
+                {
+                    var p = line.Split('\t');
+                    DateTime t;
+                    double s, k;
+                    var inv = System.Globalization.CultureInfo.InvariantCulture;
+                    if (p.Length != 4 || !DateTime.TryParseExact(p[0], "yyyy-MM-dd HH:mm:ss", inv, System.Globalization.DateTimeStyles.None, out t)) continue;
+                    if (!double.TryParse(p[1], System.Globalization.NumberStyles.Float, inv, out s) ||
+                        !double.TryParse(p[2], System.Globalization.NumberStyles.Float, inv, out k)) continue;
+                    list.Add(new Entry { Start = t, Seconds = s, Peak = k, Causes = p[3] });
+                }
+                while (list.Count > Keep) list.RemoveAt(0);
+            }
+            catch { }
+        }
+
+        private static void Save()
+        {
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            try
+            {
+                File.WriteAllLines(FilePath, list.Select(e => e.Start.ToString("yyyy-MM-dd HH:mm:ss", inv) + "\t" + e.Seconds.ToString("0", inv) + "\t" +
+                    e.Peak.ToString("0", inv) + "\t" + e.Causes.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ')).ToArray());
+            }
+            catch { }
+        }
+    }
+
+    class CpuHistoryForm : ToolDialog
+    {
+        private readonly DataGridView grid;
+        private readonly Label status;
+
+        public CpuHistoryForm()
+            : base("CPU History", "When this PC was busy (over 80% CPU), and which programs caused it.", Theme.Amber, 880, 560)
+        {
+            int right = W - 2 - 24;
+            grid = AddGrid(new Rectangle(24, 92, right - 24, H - 2 - 92 - 82));
+            DarkGrid.Col(grid, "When", "WHEN", 120, false);
+            DarkGrid.Col(grid, "Lasted", "LASTED", 70, false);
+            DarkGrid.Col(grid, "Peak", "PEAK", 50, true);
+            DarkGrid.Col(grid, "Cause", "CAUSED BY", 470, false);
+            int by = H - 2 - 20 - 38;
+            status = AddText("", new Rectangle(25, by + 10, 520, 18), Theme.F(9f), Theme.Soft);
+            AddButton("Close", null, Theme.Secondary, new Rectangle(right - 110, by, 110, 38), Close);
+            AddButton("Clear", "\uE74D", Theme.Secondary, new Rectangle(right - 110 - 10 - 110, by, 110, 38), () => { CpuHistory.Clear(); Fill(); });
+            Fill();
+            Shown += (s, e) => grid.ClearSelection();
+        }
+
+        private void Fill()
+        {
+            var all = CpuHistory.All();
+            grid.Rows.Clear();
+            foreach (var e in all)
+                grid.Rows.Add(e.Start.ToString("d MMM, h:mm tt"), Lasted(e.Seconds), e.Peak.ToString("0") + "%", e.Causes);
+            grid.ClearSelection();
+            status.Text = all.Count == 0 ? "Nothing yet. Busy moments are noted here while the app is running." : all.Count + (all.Count == 1 ? " busy moment" : " busy moments") + " noted";
+        }
+
+        private static string Lasted(double s)
+        {
+            return s < 60 ? s.ToString("0") + " sec" : s < 3600 ? (s / 60).ToString("0") + " min" : (s / 3600).ToString("0.0") + " hours";
+        }
+    }
+
     /// The dark list style of the Processes grid, for the tool windows.
     static class DarkGrid
     {
         public static DataGridView Create()
         {
-            var grid = new DataGridView
+            var grid = new SmoothGrid
             {
                 Dock = DockStyle.Fill,
                 BackgroundColor = Theme.Card,
@@ -6955,12 +7563,6 @@ namespace StopProcessing
                 Padding = new Padding(8, 0, 8, 0)
             };
             grid.AlternatingRowsDefaultCellStyle = new DataGridViewCellStyle { BackColor = Color.FromArgb(32, 36, 44) };
-            try
-            {
-                typeof(DataGridView).GetProperty("DoubleBuffered", BindingFlags.Instance | BindingFlags.NonPublic)
-                    .SetValue(grid, true, null);
-            }
-            catch { }
             grid.HandleCreated += (s, e) =>
             {
                 foreach (Control c in grid.Controls)
@@ -7054,7 +7656,17 @@ namespace StopProcessing
 
         protected override CreateParams CreateParams
         {
-            get { var cp = base.CreateParams; cp.ClassStyle |= 0x20000; return cp; }
+            get { var cp = base.CreateParams; cp.ClassStyle |= 0x20000; if (!painted) cp.ExStyle |= Whole.WS_EX_COMPOSITED; return cp; }
+        }
+
+        private bool painted; // the first picture is shown complete, then normal painting
+
+        protected override void OnShown(EventArgs e)
+        {
+            Whole.PaintNow(this);
+            painted = true;
+            Whole.Set(this, false);
+            base.OnShown(e);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
