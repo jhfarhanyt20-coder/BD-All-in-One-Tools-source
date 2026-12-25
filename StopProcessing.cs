@@ -22,8 +22,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("BDCoder AI (Jamil Hussain)")]
 [assembly: AssemblyDescription("BD All-in-One Tools - PC tools for Windows")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Jamil Hussain (JH Farhan), trading as BDCoder AI. All rights reserved.")]
-[assembly: AssemblyVersion("2.5.11.0")]
-[assembly: AssemblyFileVersion("2.5.11.0")]
+[assembly: AssemblyVersion("2.5.12.0")]
+[assembly: AssemblyFileVersion("2.5.12.0")]
 
 namespace StopProcessing
 {
